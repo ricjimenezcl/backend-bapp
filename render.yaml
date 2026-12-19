@@ -8,6 +8,6 @@ services:
       - key: FRONTEND_URL
         value: https://bappsearch.com
       - key: ALLOWED_ORIGINS
-        value: '["https://bappsearch.com","https://www.bappsearch.com","https://ricjimenezcl.github.io","http://localhost:8100","http://localhost:4200","http://localhost:4201","http://127.0.0.1:4200","http://127.0.0.1:4201"]'
+        value: '["https://bappsearch.com","https://www.bappsearch.com","https://ricjimenezcl.github.io","http://localhost:8100","http://localhost:4200","http://localhost:4201","http://localhost:4217","http://localhost:4218","http://127.0.0.1:4200","http://127.0.0.1:4201","http://127.0.0.1:4217","http://127.0.0.1:4218"]'
       - key: OAUTH_GOOGLE_CLIENT_ID
         value: '181446851130-fc2b6ppn6qpgume9guj49kieu6ac7fet.apps.googleusercontent.com,713984511036-kvn0om4d75dq5gqdpokjg2up7eim6gq.apps.googleusercontent.com,713984511036-s04aakme1l0norgd7g6djk08b0ur3gqo.apps.googleusercontent.com'
