@@ -60,13 +60,26 @@ class OAuthService:
 
     async def _validate_google_token(self, id_token: str) -> dict:
         """Valida el id_token contra la API de Google y retorna el payload."""
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                GOOGLE_TOKEN_INFO_URL,
-                params={"id_token": id_token},
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as resp:
-                data = await resp.json()
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    GOOGLE_TOKEN_INFO_URL,
+                    params={"id_token": id_token},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    data = await resp.json()
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            logger.warning(f"[OAUTH] Google tokeninfo no disponible: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Google no está disponible temporalmente",
+            )
+        except Exception as exc:
+            logger.exception("[OAUTH] Error inesperado consultando Google tokeninfo")
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="No se pudo validar la sesión de Google",
+            )
 
         if resp.status != 200 or data.get("error"):
             logger.warning(f"[OAUTH] Google token inválido: {data.get('error_description', data.get('error'))}")
@@ -297,29 +310,26 @@ class OAuthService:
                 detail="Cuenta suspendida. Contacta al soporte.",
             )
 
-        # Recargar para asegurar que las relaciones estén al día
+        # Recargar el usuario y resolver perfiles mediante consultas explícitas.
+        # No leer relaciones lazy para mantener compatibilidad con sesiones async.
         await self.db.refresh(user)
 
-        # Resolver provider_id / client_id para el token
         provider_id = None
         client_id = None
-        
+        profile_name = full_name or ""
+
         if user.role == "PROVIDER":
-            if not user.provider_profile:
-                # Intento de carga manual si refresh falló por alguna razón
-                result = await self.db.execute(select(Provider).where(Provider.user_id == user.id))
-                user.provider_profile = result.scalar_one_or_none()
-            
-            if user.provider_profile:
-                provider_id = user.provider_profile.id
-                
+            result = await self.db.execute(select(Provider).where(Provider.user_id == user.id))
+            provider_profile = result.scalar_one_or_none()
+            if provider_profile:
+                provider_id = provider_profile.id
+                profile_name = profile_name or provider_profile.full_name or ""
         elif user.role == "CLIENT":
-            if not user.client_profile:
-                result = await self.db.execute(select(UserProfile).where(UserProfile.user_id == user.id))
-                user.client_profile = result.scalar_one_or_none()
-                
-            if user.client_profile:
-                client_id = user.client_profile.id
+            result = await self.db.execute(select(UserProfile).where(UserProfile.user_id == user.id))
+            client_profile = result.scalar_one_or_none()
+            if client_profile:
+                client_id = client_profile.id
+                profile_name = profile_name or client_profile.full_name or ""
 
         token = self.auth_service.create_access_token(data={
             "sub": user.email,
@@ -346,7 +356,7 @@ class OAuthService:
             "provider_id": provider_id,
             "client_id": client_id,
             "email": user.email,
-            "name": full_name or (user.provider_profile.full_name if provider_id else None) or (user.client_profile.full_name if client_id else None),
+            "name": profile_name,
             "avatar_url": avatar_url or user.oauth_avatar_url,
             "terms_accepted": user.terms_accepted,
             "is_new_user": is_new_user,
