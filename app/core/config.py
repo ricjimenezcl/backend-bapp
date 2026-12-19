@@ -190,8 +190,8 @@ class Settings(BaseSettings):
             )
 
         # Evitar llaves OAuth vacías en prod cuando se usa social login.
-        if self.OAUTH_GOOGLE_CLIENT_ID and not self.OAUTH_GOOGLE_CLIENT_SECRET:
-            raise ValueError("Falta OAUTH_GOOGLE_CLIENT_SECRET en producción")
+        # Google Sign-In con id_token no requiere client secret.
+        # Facebook mantiene su validación separada si se usa social login.
         if self.OAUTH_FB_CLIENT_ID and not self.OAUTH_FB_CLIENT_SECRET:
             raise ValueError("Falta OAUTH_FB_CLIENT_SECRET en producción")
 
