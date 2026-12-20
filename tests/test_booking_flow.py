@@ -448,3 +448,34 @@ class TestAvailabilityBlocking:
             BookingStatus.IN_PROGRESS,
         ]
         assert BookingStatus.COMPLETED not in occupied
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GRUPO 8 — Chat: restricciones de rol
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestChatRoleRestriction:
+    @pytest.mark.asyncio
+    async def test_provider_cannot_start_new_conversation(self):
+        from app.api.v1.endpoints.chat import get_or_create_conversation
+
+        provider = MagicMock()
+        provider.id = 20
+
+        provider_result = MagicMock()
+        provider_result.scalars.return_value.first.return_value = provider
+
+        existing_result = MagicMock()
+        existing_result.scalar_one_or_none.return_value = None
+
+        db = AsyncMock()
+        db.execute = AsyncMock(side_effect=[provider_result, existing_result])
+
+        user = MagicMock()
+        user.id = 10
+        user.role = "PROVIDER"
+
+        with pytest.raises(Exception) as exc:
+            await get_or_create_conversation(provider_id=20, current_user=user, db=db)
+
+        assert getattr(exc.value, "status_code", 403) == 403

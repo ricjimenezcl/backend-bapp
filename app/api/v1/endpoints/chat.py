@@ -169,6 +169,13 @@ async def get_or_create_conversation(
                 if pe.status_code == status.HTTP_403_FORBIDDEN:
                     raise
 
+        # Reforzar: solo perfiles CLIENT pueden iniciar conversaciones nuevas
+        if current_user.role != "CLIENT":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Solo perfiles cliente pueden iniciar conversaciones nuevas con proveedores"
+            )
+
         service = ChatService(db)
         conversation = await service.get_or_create_conversation(
             client_id=current_user.id,
