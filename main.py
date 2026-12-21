@@ -648,11 +648,17 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 def create_app() -> FastAPI:
     _logger = logging.getLogger(__name__)
 
+    _is_production = (settings.ENVIRONMENT or "").lower() == "production"
+
     app = FastAPI(
         title="Service Finder API",
         description="Backend para aplicación de servicios por geolocalización",
         version="1.0.0",
-        lifespan=lifespan
+        lifespan=lifespan,
+        # La documentación interactiva expone el esquema completo: solo fuera de production
+        docs_url=None if _is_production else "/docs",
+        redoc_url=None if _is_production else "/redoc",
+        openapi_url=None if _is_production else "/openapi.json",
     )
 
     # Security headers (primero, envuelve todo)

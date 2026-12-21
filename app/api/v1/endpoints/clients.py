@@ -9,6 +9,8 @@ from pydantic import BaseModel
 
 from app.core.database import get_db_async
 from app.models.user import User, UserProfile
+from app.models.booking import Booking
+from app.models.provider import Provider
 from app.dependencies import get_current_active_user
 
 logger = logging.getLogger(__name__)
@@ -178,8 +180,26 @@ async def get_client_by_id(
 ):
     """
     Obtener perfil público de un cliente por su user_id.
+    Contiene email y teléfono: solo lo ve el propio cliente, un ADMIN o un proveedor
+    que tenga (o haya tenido) una reserva con ese cliente.
     Devuelve: id (UserProfile.id), user_id, run, full_name, phone, avatar, bio, rating_avg, email.
     """
+    if current_user.id != client_id and current_user.role != "ADMIN":
+        allowed = False
+        if current_user.role == "PROVIDER":
+            link = await db.execute(
+                select(Booking.id)
+                .join(Provider, Provider.id == Booking.provider_id)
+                .where(Provider.user_id == current_user.id, Booking.client_id == client_id)
+                .limit(1)
+            )
+            allowed = link.scalar_one_or_none() is not None
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to view this client"
+            )
+
     query = (
         select(User)
         .options(selectinload(User.client_profile))

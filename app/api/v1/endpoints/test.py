@@ -21,6 +21,15 @@ router = APIRouter(tags=["test"], prefix="/test")
 logger = logging.getLogger(__name__)
 
 
+def _require_test_access(user: User) -> None:
+    """Estos endpoints son solo de desarrollo: nunca en production y solo ADMIN."""
+    if (settings.ENVIRONMENT or "").lower() == "production" or user.role != "ADMIN":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Test endpoint only available in development mode"
+        )
+
+
 @router.post("/send-email")
 async def test_send_email(
     to_email: str,
@@ -33,11 +42,7 @@ async def test_send_email(
     Test email sending
     Only available in development mode
     """
-    if not settings.DEBUG:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Test endpoint only available in development mode"
-        )
+    _require_test_access(current_user)
     
     try:
         email_service = EmailService()
@@ -70,11 +75,7 @@ async def test_send_sms(
     Test SMS sending via Twilio
     Only available in development mode
     """
-    if not settings.DEBUG:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Test endpoint only available in development mode"
-        )
+    _require_test_access(current_user)
     
     try:
         from app.services.twilio_service import TwilioService
@@ -111,11 +112,7 @@ async def test_send_whatsapp(
     Test WhatsApp sending via Twilio
     Only available in development mode
     """
-    if not settings.DEBUG:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Test endpoint only available in development mode"
-        )
+    _require_test_access(current_user)
     
     try:
         from app.services.twilio_service import TwilioService
@@ -159,11 +156,7 @@ async def test_emit_event(
     
     event_type options: "booking.created", "booking.accepted", "booking.rejected"
     """
-    if not settings.DEBUG:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Test endpoint only available in development mode"
-        )
+    _require_test_access(current_user)
     
     try:
         dispatcher = get_dispatcher()
@@ -219,11 +212,7 @@ async def test_event_history(
     Get recent event history for debugging
     Only available in development mode
     """
-    if not settings.DEBUG:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Test endpoint only available in development mode"
-        )
+    _require_test_access(current_user)
     
     try:
         dispatcher = get_dispatcher()
@@ -255,11 +244,7 @@ async def test_create_notification(
     Test creating a notification directly in DB
     Only available in development mode
     """
-    if not settings.DEBUG:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Test endpoint only available in development mode"
-        )
+    _require_test_access(current_user)
     
     try:
         notification_service = NotificationService(db)

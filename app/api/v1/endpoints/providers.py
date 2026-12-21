@@ -382,6 +382,8 @@ async def get_nearby_providers(
     viewer: Optional[User] = Depends(get_viewer_user),
 ):
     """Obtener proveedores cercanos a la ubicación del usuario (con cache best-effort)"""
+    _enforce_client_daily_search_limit(viewer)
+    _track_client_search(viewer)
     # Usar service_name como categoría para la key de cache (si no hay, usar 0)
     category_id = hash(service_name) if service_name else 0
     cached = get_nearby_providers_cache(category_id, lat, lng)
@@ -657,6 +659,119 @@ async def geocoding_search(
 
     cache_set(cache_key, results, ttl=604800)  # 7 días
     return {"source": "api", "results": results}
+
+
+# NOTA: debe declararse antes de /{provider_id}, que de lo contrario captura "text-search".
+# ─── Búsqueda por texto libre ──────────────────────────────────────────────
+
+from sqlalchemy import or_, and_
+from app.models.service import Service
+
+
+@router.get("/text-search", response_model=List[ServiceProviderResponse])
+async def text_search_providers(
+    q: str = Query(..., min_length=2, max_length=100, description="Término de búsqueda"),
+    page: int = Query(1, ge=1, description="Página"),
+    limit: int = Query(20, ge=1, le=50, description="Resultados por página"),
+    db: AsyncSession = Depends(get_db_async),
+    current_user: Optional[User] = Depends(get_viewer_user),
+):
+    """Búsqueda de proveedores por texto libre.
+
+    Busca en: nombre del negocio, descripción del servicio, nombre del proveedor
+    y nombre de categoría. Case-insensitive, match parcial (ILIKE).
+    Soporta paginación con page/limit.
+    """
+    _enforce_client_daily_search_limit(current_user)
+    _track_client_search(current_user)
+    offset = (page - 1) * limit
+    search_term = f"%{q}%"
+
+    stmt = (
+        select(ServiceProvider)
+        .join(Provider, ServiceProvider.provider_id == Provider.id)
+        .join(User, Provider.user_id == User.id)
+        .outerjoin(Service, ServiceProvider.service_id == Service.id)
+        .where(
+            and_(
+                ServiceProvider.validation_status == "approved",
+                ServiceProvider.is_available == True,
+                or_(
+                    ServiceProvider.business_name.ilike(search_term),
+                    ServiceProvider.description.ilike(search_term),
+                    Provider.full_name.ilike(search_term),
+                    Service.name.ilike(search_term),
+                ),
+            )
+        )
+        .options(
+            selectinload(ServiceProvider.provider),
+            selectinload(ServiceProvider.service),
+        )
+        # Boost simple: proveedores con Premium activo (flag + vigencia real,
+        # igual que User.is_premium_active) aparecen primero, sin alterar el
+        # resto del orden/algoritmo de búsqueda.
+        .order_by(
+            case(
+                (
+                    and_(User.has_premium.is_(True), User.premium_expires_at > func.now()),
+                    1,
+                ),
+                else_=0,
+            ).desc()
+        )
+        .offset(offset)
+        .limit(limit)
+    )
+
+    result = await db.execute(stmt)
+    service_providers = result.scalars().all()
+
+    from datetime import datetime as _dt
+    response = []
+    for sp in service_providers:
+        provider = sp.provider
+        sc = sp.service_category
+
+        sc_resp = None
+        if sc:
+            from app.schemas.provider import ServiceCategoryResponse
+            sc_resp = ServiceCategoryResponse(
+                id=sc.id,
+                name=sc.name,
+                description=sc.description,
+                icon=sc.icon,
+                parent_category=getattr(sc, "parent_category", None),
+                is_active=sc.is_active,
+                main_category_id=sc.main_category_id,
+                created_at=sc.created_at or _dt.utcnow(),
+            )
+
+        response.append(
+            ServiceProviderResponse(
+                id=sp.id,
+                provider_id=sp.provider_id,
+                service_id=sp.service_id,
+                business_name=sp.business_name,
+                description=sp.description or "",
+                address=sp.address,
+                latitude=sp.latitude or 0,
+                longitude=sp.longitude or 0,
+                phone=sp.phone,
+                hourly_rate=sp.hourly_rate,
+                is_available=sp.is_available,
+                validation_status=str(sp.validation_status.value if hasattr(sp.validation_status, 'value') else sp.validation_status),
+                rating_avg=sp.rating_avg or 0,
+                total_reviews=sp.total_reviews or 0,
+                created_at=sp.created_at or _dt.utcnow(),
+                full_name=provider.full_name if provider else "",
+                avatar=provider.avatar if provider else None,
+                service_category=sc_resp,
+                distance=None,  # text-search no filtra por ubicación
+            )
+        )
+
+    return _mask_service_list(response, current_user)
 
 
 @router.get("/{provider_id}", response_model=ProviderResponse)
@@ -1152,6 +1267,10 @@ async def create_service_provider(
                 detail=f"Perfil incompleto: Debes registrar tu {', '.join(missing_fields)} en tu perfil antes de crear servicios."
             )
         
+        # El teléfono del servicio es opcional en el payload; si falta se usa el del
+        # perfil (ya validado arriba) porque service_providers.phone es NOT NULL.
+        service_phone = service_data.fono or provider.phone
+
         # DEPURACIÓN: Verificar qué provider se encontró
         logger.info(f"✅ Provider encontrado:")
         logger.info(f"   - Provider ID: {provider.id}")
@@ -1252,7 +1371,7 @@ async def create_service_provider(
                 "address":        service_data.direccion,
                 "latitude":       float(service_data.lat),
                 "longitude":      float(service_data.lng),
-                "phone":          service_data.fono,
+                "phone":          service_phone,
                 "hourly_rate":    None,
                 "is_available":   new_validation_status == "approved",
                 "validation_status": new_validation_status,
@@ -1319,7 +1438,7 @@ async def create_service_provider(
             address=service_data.direccion,
             latitude=service_data.lat,
             longitude=service_data.lng,
-            phone=service_data.fono,
+            phone=service_phone,
             hourly_rate=None,
             is_available=new_validation_status == "approved",
             validation_status=new_validation_status,
@@ -1336,7 +1455,7 @@ async def create_service_provider(
         logger.error(f"❌ Traceback completo: {traceback.format_exc()}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error creating service: {str(e)}"
+            detail="No se pudo crear el servicio. Intenta nuevamente."
         )
 
 # ⚠️ IMPORTANTE: Poner rutas MÁS ESPECÍFICAS PRIMERO (con más parámetros)
@@ -1684,6 +1803,7 @@ async def update_service_provider(
     provider_id: int,
     service_id: int,  # PK de service_providers (ServiceProvider.id), no FK de service_categories
     update_data: ServiceProviderUpdateRequest,
+    current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db_async)
 ):
     """
@@ -1692,6 +1812,19 @@ async def update_service_provider(
     """
     try:
         logger.info(f"🔍 Actualizando servicio {service_id} del proveedor {provider_id}")
+
+        # Verificar ownership: el provider debe pertenecer al usuario autenticado
+        owner_result = await db.execute(
+            select(Provider.id).where(
+                Provider.id == provider_id,
+                Provider.user_id == current_user.id
+            )
+        )
+        if not owner_result.scalar_one_or_none():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to update services of this provider"
+            )
 
         result = await db.execute(
             select(ServiceProvider)
@@ -2036,117 +2169,6 @@ async def get_provider_avatar(
         "avatar": provider.avatar,
         "provider_id": provider_id
     }
-
-# ─── Búsqueda por texto libre ──────────────────────────────────────────────
-
-from sqlalchemy import or_, and_
-from app.models.service import Service
-
-
-@router.get("/text-search", response_model=List[ServiceProviderResponse])
-async def text_search_providers(
-    q: str = Query(..., min_length=2, max_length=100, description="Término de búsqueda"),
-    page: int = Query(1, ge=1, description="Página"),
-    limit: int = Query(20, ge=1, le=50, description="Resultados por página"),
-    db: AsyncSession = Depends(get_db_async),
-    current_user: Optional[User] = Depends(get_viewer_user),
-):
-    """Búsqueda de proveedores por texto libre.
-
-    Busca en: nombre del negocio, descripción del servicio, nombre del proveedor
-    y nombre de categoría. Case-insensitive, match parcial (ILIKE).
-    Soporta paginación con page/limit.
-    """
-    _track_client_search(current_user)
-    offset = (page - 1) * limit
-    search_term = f"%{q}%"
-
-    stmt = (
-        select(ServiceProvider)
-        .join(Provider, ServiceProvider.provider_id == Provider.id)
-        .join(User, Provider.user_id == User.id)
-        .outerjoin(Service, ServiceProvider.service_id == Service.id)
-        .where(
-            and_(
-                ServiceProvider.validation_status == "approved",
-                ServiceProvider.is_available == True,
-                or_(
-                    ServiceProvider.business_name.ilike(search_term),
-                    ServiceProvider.description.ilike(search_term),
-                    Provider.full_name.ilike(search_term),
-                    Service.name.ilike(search_term),
-                ),
-            )
-        )
-        .options(
-            selectinload(ServiceProvider.provider),
-            selectinload(ServiceProvider.service),
-        )
-        # Boost simple: proveedores con Premium activo (flag + vigencia real,
-        # igual que User.is_premium_active) aparecen primero, sin alterar el
-        # resto del orden/algoritmo de búsqueda.
-        .order_by(
-            case(
-                (
-                    and_(User.has_premium.is_(True), User.premium_expires_at > func.now()),
-                    1,
-                ),
-                else_=0,
-            ).desc()
-        )
-        .offset(offset)
-        .limit(limit)
-    )
-
-    result = await db.execute(stmt)
-    service_providers = result.scalars().all()
-
-    from datetime import datetime as _dt
-    response = []
-    for sp in service_providers:
-        provider = sp.provider
-        sc = sp.service_category
-
-        sc_resp = None
-        if sc:
-            from app.schemas.provider import ServiceCategoryResponse
-            sc_resp = ServiceCategoryResponse(
-                id=sc.id,
-                name=sc.name,
-                description=sc.description,
-                icon=sc.icon,
-                parent_category=getattr(sc, "parent_category", None),
-                is_active=sc.is_active,
-                main_category_id=sc.main_category_id,
-                created_at=sc.created_at or _dt.utcnow(),
-            )
-
-        response.append(
-            ServiceProviderResponse(
-                id=sp.id,
-                provider_id=sp.provider_id,
-                service_id=sp.service_id,
-                business_name=sp.business_name,
-                description=sp.description or "",
-                address=sp.address,
-                latitude=sp.latitude or 0,
-                longitude=sp.longitude or 0,
-                phone=sp.phone,
-                hourly_rate=sp.hourly_rate,
-                is_available=sp.is_available,
-                validation_status=str(sp.validation_status.value if hasattr(sp.validation_status, 'value') else sp.validation_status),
-                rating_avg=sp.rating_avg or 0,
-                total_reviews=sp.total_reviews or 0,
-                created_at=sp.created_at or _dt.utcnow(),
-                full_name=provider.full_name if provider else "",
-                avatar=provider.avatar if provider else None,
-                service_category=sc_resp,
-                distance=None,  # text-search no filtra por ubicación
-            )
-        )
-
-    return _mask_service_list(response, current_user)
-
 
 # ============================================================================
 # DISPONIBILIDAD DE HORARIOS POR SERVICIO PUBLICADO (service_availability)

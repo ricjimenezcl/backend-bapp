@@ -107,14 +107,14 @@ async def get_client_bookings_stats(
     }
 
     for booking in bookings:
-        status = (booking.status or "").upper()
-        if status in by_status:
-            by_status[status] += 1
+        booking_status = (booking.status or "").upper()
+        if booking_status in by_status:
+            by_status[booking_status] += 1
 
     total_revenue = 0.0
     for booking in bookings:
-        status = (booking.status or "").upper()
-        if status in {"APPROVED", "CONFIRMED", "IN_PROGRESS", "COMPLETED"}:
+        booking_status = (booking.status or "").upper()
+        if booking_status in {"APPROVED", "CONFIRMED", "IN_PROGRESS", "COMPLETED"}:
             total_revenue += float(booking.total_price or 0)
 
     stats = {
