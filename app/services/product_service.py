@@ -187,10 +187,12 @@ class ProductService:
                 "platforms": [
                     {
                         "id": pp.id,
+                        "product_id": pp.product_id,
                         "platform": pp.platform,
                         "platform_product_id": pp.platform_product_id,
                         "platform_price": pp.platform_price,
-                        "is_active": pp.is_active
+                        "is_active": pp.is_active,
+                        "created_at": pp.created_at,
                     }
                     for pp in platform_products
                 ]
