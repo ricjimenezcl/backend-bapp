@@ -23,7 +23,7 @@ from pydantic import BaseModel, EmailStr, ValidationError
 from app.services.auth_service import AuthService
 from app.services.email_service import email_service
 from app.core.config import settings
-from app.core.redis import rate_limit, cache_set, cache_get
+from app.core.redis import rate_limit, cache_set, cache_get, cache_get_del
 
 logger = logging.getLogger(__name__)
 security = HTTPBearer()
@@ -671,7 +671,8 @@ class RefreshTokenRequest(BaseModel):
 
 
 class WebSessionFromTokenRequest(BaseModel):
-    token: str
+    token: Optional[str] = None
+    code: Optional[str] = None
 
 
 RISC_CONFIG_URL = "https://accounts.google.com/.well-known/risc-configuration"
@@ -1015,9 +1016,46 @@ async def create_web_session_from_token(
     from app.models.provider import Provider
     from app.models.user import UserProfile
 
+    code = (body.code or "").strip()
     token = (body.token or "").strip()
-    if not token:
-        raise HTTPException(status_code=400, detail="Token requerido")
+
+    code_payload = None
+    if code:
+        code_payload = cache_get_del(f"payment-session-code:{code}")
+        if not code_payload:
+            raise HTTPException(status_code=401, detail="Código de pago inválido o expirado")
+        email = code_payload.get("email")
+        user_id = code_payload.get("user_id")
+        if not email or not user_id:
+            raise HTTPException(status_code=401, detail="Código de pago inválido")
+        jti = None
+        iat = None
+    elif token:
+        try:
+            payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        except JWTError:
+            raise HTTPException(status_code=401, detail="Token inválido o expirado")
+
+        if payload.get("token_type", "access") != "access":
+            raise HTTPException(status_code=401, detail="Tipo de token inválido")
+
+        jti = payload.get("jti")
+        if jti:
+            try:
+                if cache_get(f"blacklist:jwt:{jti}") is not None:
+                    raise HTTPException(status_code=401, detail="Token revocado")
+            except HTTPException:
+                raise
+            except Exception:
+                pass
+
+        email = payload.get("sub")
+        user_id = payload.get("user_id")
+        if not email or not user_id:
+            raise HTTPException(status_code=401, detail="Payload de token inválido")
+        iat = payload.get("iat")
+    else:
+        raise HTTPException(status_code=400, detail="Código o token requerido")
 
     # Rate limit: 20 intercambios por IP por minuto
     try:
@@ -1033,30 +1071,6 @@ async def create_web_session_from_token(
     except Exception:
         pass  # fail-open
 
-    try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-    except JWTError:
-        raise HTTPException(status_code=401, detail="Token inválido o expirado")
-
-    if payload.get("token_type", "access") != "access":
-        raise HTTPException(status_code=401, detail="Tipo de token inválido")
-
-    jti = payload.get("jti")
-    if jti:
-        try:
-            if cache_get(f"blacklist:jwt:{jti}") is not None:
-                raise HTTPException(status_code=401, detail="Token revocado")
-        except HTTPException:
-            raise
-        except Exception:
-            pass  # fail-open
-
-    email = payload.get("sub")
-    user_id = payload.get("user_id")
-    if not email or not user_id:
-        raise HTTPException(status_code=401, detail="Payload de token inválido")
-
-    iat = payload.get("iat")
     if iat:
         try:
             cutoff = cache_get(f"security:revoke:user:{user_id}:after")
@@ -1065,7 +1079,7 @@ async def create_web_session_from_token(
         except HTTPException:
             raise
         except Exception:
-            pass  # fail-open
+            pass
 
     result = await db.execute(select(User).where(User.id == user_id, User.email == email))
     user = result.scalar_one_or_none()
@@ -1194,7 +1208,7 @@ async def refresh_token(
         except HTTPException:
             raise
         except Exception:
-            pass  # fail-open
+            pass
 
     # Rate limit: 60 renovaciones por usuario por minuto
     # Chat + notificaciones pueden disparar bursts concurrentes al volver con token vencido.
@@ -1261,3 +1275,18 @@ async def refresh_token(
         "refresh_token": rotated_refresh_token,
         "token_type": "bearer",
     }
+
+@router.post("/payment-session-code")
+async def create_payment_session_code(
+    current_user: User = Depends(get_current_active_user),
+):
+    """Crea un código de intercambio de un solo uso para el bridge móvil-web."""
+    code = secrets.token_urlsafe(32)
+    stored = cache_set(
+        f"payment-session-code:{code}",
+        {"user_id": current_user.id, "email": current_user.email, "role": str(current_user.role)},
+        ttl=60,
+    )
+    if not stored:
+        raise HTTPException(status_code=503, detail="Servicio temporal de pago no disponible")
+    return {"code": code, "expires_in": 60}

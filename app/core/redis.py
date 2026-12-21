@@ -149,6 +149,21 @@ def cache_publish(channel: str, payload: Any) -> bool:
         return False
 
 
+def cache_get_del(key: str) -> Optional[Any]:
+    """Obtiene y elimina una clave de forma atómica; usada para códigos de un solo uso."""
+    client = _get_client()
+    if client is None:
+        return None
+    try:
+        raw = getattr(client, "getdel", lambda _key: None)(key)
+        if raw is None:
+            return None
+        return _deserialize(raw)
+    except Exception as exc:
+        logger.error(f"Redis GETDEL error [{key}]: {exc}")
+        return None
+
+
 # --------------------------------------------------
 # Rate limiting
 # --------------------------------------------------
