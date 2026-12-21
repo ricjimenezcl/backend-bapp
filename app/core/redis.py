@@ -121,6 +121,21 @@ def cache_delete(key: str) -> bool:
         return False
 
 
+def cache_delete_pattern(pattern: str) -> int:
+    """Delete every key matching a glob pattern (SCAN, non-blocking). Returns deleted count."""
+    client = _get_client()
+    if client is None:
+        return 0
+    try:
+        deleted = 0
+        for key in client.scan_iter(match=pattern, count=200):
+            deleted += client.delete(key)
+        return deleted
+    except Exception as exc:
+        logger.error(f"Redis DEL pattern error [{pattern}]: {exc}")
+        return 0
+
+
 def cache_publish(channel: str, payload: Any) -> bool:
     """Publish a message to a channel."""
     client = _get_client()

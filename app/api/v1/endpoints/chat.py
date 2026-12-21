@@ -21,7 +21,7 @@ from app.services.chat_service import ChatService
 from app.services.content_filter import ContentFilterService
 from app.services.premium_service import PremiumService
 from app.infra.redis import get_chat_messages_cache, set_chat_messages_cache
-from app.infra.redis import get_chat_conversations_cache, set_chat_conversations_cache
+from app.infra.redis import get_chat_conversations_cache, set_chat_conversations_cache, invalidate_chat_cache
 from app.services.notification_dispatcher import NotificationDispatcher
 from app.dependencies import get_current_user
 from app.api.websocket.connection_manager import connection_manager
@@ -182,6 +182,7 @@ async def get_or_create_conversation(
             client_id=current_user.id,
             provider_id=provider_id
         )
+        invalidate_chat_cache(None, [current_user.id, provider.user_id])
         
         # Manual conversion to avoid serialization issues
         return ConversationDetailResponse(
@@ -460,6 +461,10 @@ async def send_message(
             sender_id=sender_id,
             content=request.content
         )
+        provider_user_id = (await db.execute(
+            select(Provider.user_id).where(Provider.id == conversation.provider_id)
+        )).scalar_one_or_none()
+        invalidate_chat_cache(conversation_id, [conversation.client_id, provider_user_id])
         # Determine recipient (the other participant) — usando User.id en ambos casos
         # conversation.client_id ya es User.id
         # conversation.provider_id es Provider.id → hay que resolver el User.id del proveedor
@@ -639,6 +644,7 @@ async def mark_conversation_read(
             conversation_id=conversation_id,
             reader_id=current_user.id
         )
+        invalidate_chat_cache(conversation_id, [current_user.id])
         return {"status": "success", "marked_read": count}
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
@@ -657,6 +663,7 @@ async def mark_all_messages_as_read(
             conversation_id=conversation_id,
             reader_id=current_user.id
         )
+        invalidate_chat_cache(conversation_id, [current_user.id])
         return {"status": "success", "marked_read": count}
     except Exception as e:
         raise HTTPException(

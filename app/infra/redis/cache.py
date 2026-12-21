@@ -4,7 +4,7 @@ Moved from app/infra/redis.py to avoid package conflict
 """
 
 from typing import Optional, List
-from app.core.redis import cache_get, cache_set, cache_delete
+from app.core.redis import cache_get, cache_set, cache_delete, cache_delete_pattern
 
 # ===========================
 # Cache: Notificaciones de usuario
@@ -50,6 +50,14 @@ def get_chat_conversations_cache(user_id: int, provider_id: int, skip: int, limi
 
 def set_chat_conversations_cache(user_id: int, provider_id: int, skip: int, limit: int, data):
     cache_set(_chat_conversations_key(user_id, provider_id, skip, limit), data, ttl=CHAT_CONVERSATIONS_TTL)
+
+def invalidate_chat_cache(conversation_id: Optional[int] = None, user_ids: Optional[List[int]] = None) -> None:
+    """Invalida los mensajes cacheados de una conversación y las listas de conversaciones de los usuarios indicados."""
+    if conversation_id is not None:
+        cache_delete_pattern(f"cache:chat:messages:{conversation_id}:*")
+    for user_id in set(user_ids or []):
+        if user_id is not None:
+            cache_delete_pattern(f"cache:chat:conversations:{user_id}:*")
 
 # ===========================
 # Configuración

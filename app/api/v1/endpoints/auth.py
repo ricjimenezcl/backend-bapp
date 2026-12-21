@@ -255,10 +255,8 @@ async def reset_password(
     )
     user = result.scalar_one_or_none()
     if not user:
-        raise HTTPException(
-            status_code=404,
-            detail="No existe un usuario con ese correo electrónico."
-        )
+        # Respuesta neutra: no revelar si el correo existe (evita enumeración de usuarios)
+        return JSONResponse({"message": "Si el correo existe, te enviamos instrucciones para restablecer tu contraseña."})
 
     reset_token = secrets.token_urlsafe(32)
     # La columna es TIMESTAMP WITHOUT TIME ZONE, por lo que guardamos UTC naive.

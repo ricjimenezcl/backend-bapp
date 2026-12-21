@@ -5,7 +5,7 @@ from app.infra.redis.client import RedisClient, redis_client
 from app.infra.redis.cache import (
     get_notifications_cache, set_notifications_cache,
     get_chat_messages_cache, set_chat_messages_cache,
-    get_chat_conversations_cache, set_chat_conversations_cache,
+    get_chat_conversations_cache, set_chat_conversations_cache, invalidate_chat_cache,
     get_nearby_providers_cache, set_nearby_providers_cache,
     get_provider_profile_cache, set_provider_profile_cache, invalidate_provider_cache,
     get_provider_detailed_cache, set_provider_detailed_cache, invalidate_provider_detailed_cache,
@@ -18,7 +18,7 @@ __all__ = [
     "redis_client",
     "get_notifications_cache", "set_notifications_cache",
     "get_chat_messages_cache", "set_chat_messages_cache",
-    "get_chat_conversations_cache", "set_chat_conversations_cache",
+    "get_chat_conversations_cache", "set_chat_conversations_cache", "invalidate_chat_cache",
     "get_nearby_providers_cache", "set_nearby_providers_cache",
     "get_provider_profile_cache", "set_provider_profile_cache", "invalidate_provider_cache",
     "get_provider_detailed_cache", "set_provider_detailed_cache", "invalidate_provider_detailed_cache",

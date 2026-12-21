@@ -512,7 +512,8 @@ async def update_booking_status(
             )
         elif new_status in ("REJECTED", "CANCELLED"):
             return await booking_service.cancel_booking(
-                booking_id_int, provider_id, CancelBookingRequest(reason="Rejected by provider")
+                booking_id_int, provider_id,
+                CancelBookingRequest(reason="PROVIDER_REQUEST", reason_comment="Rechazada por el proveedor"),
             )
         elif new_status == "COMPLETED":
             return await booking_service.complete_booking(booking_id_int, provider_id)
