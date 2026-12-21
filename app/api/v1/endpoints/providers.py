@@ -126,6 +126,72 @@ def _track_client_search(current_user: Optional[User]) -> None:
     increment_daily_counter(key, 60 * 60 * 24)
 
 
+# ── Enmascarado de datos de contacto ─────────────────────────────────────────
+# Teléfono, correo, dirección y RUN solo los ve: el propio proveedor, un ADMIN
+# o un usuario con Premium activo. El resto recibe un texto neutro (el caché
+# conserva siempre el dato real; el enmascarado se aplica tras leerlo).
+CONTACT_HIDDEN = "Oculto"
+
+
+def _viewer_can_see_contact(viewer: Optional[User], owner_user_id: Optional[int] = None) -> bool:
+    if viewer is None:
+        return False
+    if owner_user_id is not None and viewer.id == owner_user_id:
+        return True
+    role = getattr(viewer.role, "value", viewer.role)
+    if str(role).upper() == "ADMIN":
+        return True
+    return bool(viewer.is_premium_active)
+
+
+def _mask_fields(item: Any, fields: tuple) -> Any:
+    """Devuelve una copia (dict o modelo pydantic) con los campos ocultados."""
+    if isinstance(item, dict):
+        masked = dict(item)
+        for field in fields:
+            if masked.get(field):
+                masked[field] = CONTACT_HIDDEN
+        return masked
+    update = {f: CONTACT_HIDDEN for f in fields if getattr(item, f, None)}
+    if hasattr(item, "model_copy"):
+        return item.model_copy(update=update)
+    return item.copy(update=update)
+
+
+def _mask_service_contact(item: Any, viewer: Optional[User], owner_user_id: Optional[int] = None) -> Any:
+    """Oculta phone/address de un servicio (item de lista o detalle)."""
+    if owner_user_id is None:
+        owner_user_id = item.get("user_id") if isinstance(item, dict) else getattr(item, "user_id", None)
+    if _viewer_can_see_contact(viewer, owner_user_id):
+        return item
+    return _mask_fields(item, ("phone", "address"))
+
+
+def _mask_service_list(items: Any, viewer: Optional[User]) -> Any:
+    if not isinstance(items, list) or _viewer_can_see_contact(viewer):
+        return items
+    return [_mask_service_contact(i, viewer) for i in items]
+
+
+def _mask_provider_contact(data: Any, viewer: Optional[User], owner_user_id: Optional[int]) -> Any:
+    """Oculta phone/email/run del proveedor y phone/address de sus servicios."""
+    is_owner = viewer is not None and owner_user_id is not None and viewer.id == owner_user_id
+    role = getattr(getattr(viewer, "role", None), "value", getattr(viewer, "role", None))
+    is_admin = str(role).upper() == "ADMIN"
+    can_contact = _viewer_can_see_contact(viewer, owner_user_id)
+
+    masked = data
+    if not can_contact:
+        masked = _mask_fields(masked, ("phone", "email"))
+    if not (is_owner or is_admin):
+        masked = _mask_fields(masked, ("run",))
+    if isinstance(masked, dict) and isinstance(masked.get("services"), list) and not can_contact:
+        masked["services"] = [
+            _mask_fields(s, ("phone", "address")) for s in masked["services"]
+        ]
+    return masked
+
+
 # Endpoint para validación biométrica de proveedor
 @router.post("/validate-identity", response_model=ProviderResponse)
 async def validate_identity(
@@ -312,7 +378,8 @@ async def get_nearby_providers(
     lng: float = Query(..., description="Longitud del usuario"),
     radius: float = Query(10, description="Radio en kilómetros"),
     service_name: Optional[str] = Query(None, description="Nombre del servicio"),
-    db: AsyncSession = Depends(get_db_async)
+    db: AsyncSession = Depends(get_db_async),
+    viewer: Optional[User] = Depends(get_viewer_user),
 ):
     """Obtener proveedores cercanos a la ubicación del usuario (con cache best-effort)"""
     # Usar service_name como categoría para la key de cache (si no hay, usar 0)
@@ -320,7 +387,7 @@ async def get_nearby_providers(
     cached = get_nearby_providers_cache(category_id, lat, lng)
     if cached:
         logger.info(f"✅ [CACHE] Proveedores cercanos hit ({category_id}, {lat}, {lng})")
-        return cached
+        return _mask_service_list(cached, viewer)
     geolocation_service = GeolocationService(db)
     providers = await geolocation_service.find_nearby_providers(
         user_lat=lat,
@@ -330,7 +397,7 @@ async def get_nearby_providers(
     )
     set_nearby_providers_cache(category_id, lat, lng, providers)
     logger.info(f"✅ [CACHE] Guardado proveedores cercanos ({category_id}, {lat}, {lng})")
-    return providers
+    return _mask_service_list(providers, viewer)
 
 @router.get("/nearby/service/{service_id}", response_model=List[ServiceProviderResponse])
 async def get_nearby_providers_by_service_id(
@@ -356,7 +423,7 @@ async def get_nearby_providers_by_service_id(
         skip=skip,
         limit=limit,
     )
-    return providers
+    return _mask_service_list(providers, current_user)
 
 
 @router.get("/nearby/services", response_model=List[ServiceProviderResponse])
@@ -433,7 +500,7 @@ async def get_nearby_providers_by_service_ids(
         return float(value) if value is not None else 999999.0
 
     merged.sort(key=_distance)
-    return merged[skip: skip + limit]
+    return _mask_service_list(merged[skip: skip + limit], current_user)
 
 @router.get("/geocoding/search")
 async def geocoding_search(
@@ -595,7 +662,8 @@ async def geocoding_search(
 @router.get("/{provider_id}", response_model=ProviderResponse)
 async def get_provider(
     provider_id: int,
-    db: AsyncSession = Depends(get_db_async)
+    db: AsyncSession = Depends(get_db_async),
+    viewer: Optional[User] = Depends(get_viewer_user),
 ):
     """Obtener información detallada de un proveedor (con cache best-effort)"""
     # Incrementar contador de vistas al perfil (fail-open, no bloquea respuesta)
@@ -609,7 +677,7 @@ async def get_provider(
     cached = get_provider_profile_cache(provider_id)
     if cached:
         logger.info(f"✅ [CACHE] Provider {provider_id} hit")
-        return ProviderResponse(**cached)
+        return _mask_provider_contact(ProviderResponse(**cached), viewer, cached.get("user_id"))
 
     from app.models.user import User
     try:
@@ -646,7 +714,7 @@ async def get_provider(
         # Guardar en cache (best-effort)
         set_provider_profile_cache(provider_id, response_data.dict())
         logger.info(f"✅ [CACHE] Guardado provider {provider_id}")
-        return response_data
+        return _mask_provider_contact(response_data, viewer, provider.user_id)
     except HTTPException:
         raise
     except Exception as e:
@@ -693,7 +761,7 @@ async def get_provider_detailed(
     cached = get_provider_detailed_cache(provider_id)
     if cached:
         logger.info(f"[CACHE] provider:detailed:{provider_id} HIT")
-        return cached
+        return _mask_provider_contact(cached, viewer, cached.get("user_id"))
 
     try:
         logger.info(f"🔍 [DB] Consultando provider detallado con ID: {provider_id}")
@@ -812,7 +880,7 @@ async def get_provider_detailed(
             set_provider_detailed_cache(provider_id, response)
         except Exception:
             pass  # fail-open: no romper respuesta si cache falla
-        return response
+        return _mask_provider_contact(response, viewer, provider.user_id)
         
     except HTTPException:
         raise
@@ -1566,7 +1634,7 @@ async def get_provider_service(
         
         # 7. Retornar respuesta enriquecida
         logger.info(f"✅ Respuesta completa lista para servicio {service_id}")
-        return ServiceProviderResponse(**response_dict)
+        return _mask_service_contact(ServiceProviderResponse(**response_dict), viewer, provider.user_id)
         
     except HTTPException:
         raise
@@ -1583,7 +1651,8 @@ async def get_provider_service(
 @router.get("/services/{provider_id}", response_model=List[ServiceProviderResponse])
 async def get_provider_services(
     provider_id: int,
-    db: AsyncSession = Depends(get_db_async)
+    db: AsyncSession = Depends(get_db_async),
+    viewer: Optional[User] = Depends(get_viewer_user),
 ):
     """
     Obtener todos los servicios de un proveedor
@@ -1597,8 +1666,16 @@ async def get_provider_services(
         .where(ServiceProvider.provider_id == provider_id)
     )
     services = result.scalars().all()
-    
-    return services
+
+    owner_user_id = (
+        await db.execute(select(Provider.user_id).where(Provider.id == provider_id))
+    ).scalar_one_or_none()
+    if _viewer_can_see_contact(viewer, owner_user_id):
+        return services
+    return [
+        _mask_fields(ServiceProviderResponse.model_validate(s), ("phone", "address"))
+        for s in services
+    ]
 
 # Agrega este endpoint en providers.py (antes o después del endpoint GET similar)
 
@@ -2068,7 +2145,7 @@ async def text_search_providers(
             )
         )
 
-    return response
+    return _mask_service_list(response, current_user)
 
 
 # ============================================================================
