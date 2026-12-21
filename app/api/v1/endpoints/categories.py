@@ -6,7 +6,9 @@ from typing import List, Optional
 import time
 
 from app.core.database import get_db_async
+from app.dependencies import get_current_admin
 from app.models.service_category import MainCategory
+from app.models.user import User
 from app.schemas.main_category import MainCategoryResponse, MainCategoryWithServices
 from app.schemas.service_category import ServiceCategoryResponse
 from app.schemas.subcategory import SubcategoryResponse, ServiceNewResponse
@@ -14,7 +16,8 @@ from app.schemas.subcategory import SubcategoryResponse, ServiceNewResponse
 router = APIRouter()
 
 # ── In-memory cache para datos estáticos (categorías raramente cambian) ───────
-# TTL de 10 minutos — sin invalidación manual, acepta eventual consistency.
+# TTL de 10 minutos. Se puede invalidar manualmente con
+# POST /categories/cache/invalidate (solo ADMIN).
 _CACHE_TTL = 600  # segundos
 
 _cache: dict = {}  # key → {"data": ..., "ts": float}
@@ -29,6 +32,20 @@ def _cache_get(key: str):
 
 def _cache_set(key: str, data) -> None:
     _cache[key] = {"data": data, "ts": time.monotonic()}
+
+
+@router.post("/cache/invalidate")
+async def invalidate_categories_cache(
+    current_user: User = Depends(get_current_admin),
+):
+    """Vacía la caché en memoria de categorías, subcategorías y servicios.
+
+    Útil tras editar iconos o nombres directamente en la BD. La caché es por
+    proceso: si hay varios workers, solo se limpia el que atiende la petición.
+    """
+    cleared = len(_cache)
+    _cache.clear()
+    return {"cleared_entries": cleared}
 
 @router.get("/main-categories", response_model=List[MainCategoryResponse])
 async def get_main_categories(db: AsyncSession = Depends(get_db_async)):

@@ -61,8 +61,12 @@ async def get_conversations(
         # Intentar cache
         cached = get_chat_conversations_cache(current_user.id, provider_id or 0, skip, limit)
         if cached:
-            logger.info(f"✅ [CACHE] Chat conversations hit ({current_user.id}, {provider_id}, {skip}, {limit})")
-            return ConversationListResponse(**cached)
+            try:
+                response_cached = ConversationListResponse(**cached)
+                logger.info(f"✅ [CACHE] Chat conversations hit ({current_user.id}, {provider_id}, {skip}, {limit})")
+                return response_cached
+            except Exception:
+                logger.warning("[CACHE] Chat conversations con formato inválido, se ignora", exc_info=True)
         conversations, total = await service.get_user_conversations(
             user_id=current_user.id,
             provider_id=provider_id,
@@ -78,7 +82,10 @@ async def get_conversations(
         items = []
         for conv in conversations:
             # Identificar al otro participante
-            other_user_id = conv.provider.user_id if current_user.id == conv.client_id else conv.client_id
+            if current_user.id == conv.client_id:
+                other_user_id = conv.provider.user_id if conv.provider else None
+            else:
+                other_user_id = conv.client_id
 
             other_name = "Usuario"
             other_avatar = None
@@ -90,7 +97,7 @@ async def get_conversations(
                 if hasattr(conv.client, 'client_profile') and conv.client.client_profile:
                     other_name = conv.client.client_profile.full_name
                     other_avatar = conv.client.client_profile.avatar
-                else:
+                elif conv.client.email:
                     other_name = conv.client.email.split('@')[0]
 
             last_msg = last_messages.get(conv.id)
@@ -117,6 +124,7 @@ async def get_conversations(
         logger.info(f"✅ [CACHE] Guardado chat conversations ({current_user.id}, {provider_id}, {skip}, {limit})")
         return ConversationListResponse(**response)
     except Exception as e:
+        logger.exception(f"[CHAT] get_conversations falló (user={current_user.id}): {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e)
