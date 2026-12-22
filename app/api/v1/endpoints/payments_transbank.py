@@ -559,10 +559,12 @@ def commit_transbank_transaction(
     tx_query = db.query(Transaction).filter(Transaction.user_id == current_user.id)
     if body.token:
         tx_query = tx_query.filter(Transaction.tbk_token == body.token)
-    else:
+    if body.buy_order:
         tx_query = tx_query.filter(Transaction.buy_order == body.buy_order)
 
-    tx = tx_query.order_by(Transaction.id.desc()).first()
+    # Bloqueo de fila: un commit concurrente/duplicado espera y luego ve COMPLETED,
+    # evitando doble commit en Transbank y doble activación del beneficio.
+    tx = tx_query.order_by(Transaction.id.desc()).with_for_update().first()
 
     if not tx:
         raise HTTPException(status_code=404, detail="Transaction not found")
@@ -590,29 +592,35 @@ def commit_transbank_transaction(
         db.commit()
         raise HTTPException(status_code=502, detail=f"Transbank commit failed: {str(exc)}") from exc
 
-    response_code = int(result.get("response_code", -1))
-    amount = int(result.get("amount", 0))
-    buy_order = result.get("buy_order", tx.buy_order)
+    try:
+        response_code = int(result.get("response_code", -1))
+        amount = int(result.get("amount", 0))
+    except (TypeError, ValueError):
+        response_code, amount = -1, 0
+    tbk_buy_order = result.get("buy_order")
+    tbk_status = result.get("status")
     auth_code = result.get("authorization_code")
 
-    tx.buy_order = buy_order
-    tx.authorization_code = auth_code
-    tx.platform_transaction_id = auth_code
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    tx.paid_at = now
     tx.validated_at = now
     tx.validation_response = str(result)
 
-    if response_code != 0:
+    if tbk_buy_order != tx.buy_order:
+        tx.status = TransactionStatus.FAILED
+        tx.validation_response = "Buy order mismatch"
+        db.commit()
+        raise HTTPException(status_code=400, detail="Buy order mismatch")
+
+    if response_code != 0 or tbk_status != "AUTHORIZED":
         tx.status = TransactionStatus.FAILED
         db.commit()
         return WebpayCommitTransactionResponse(
             success=False,
             status=tx.status.value,
-            buy_order=buy_order,
+            buy_order=tx.buy_order,
             amount=amount,
             transaction_id=tx.id,
-            error=result.get("status", "Transbank rejected transaction"),
+            error=tbk_status or "Transbank rejected transaction",
         )
 
     if amount != int(tx.amount):
@@ -621,6 +629,9 @@ def commit_transbank_transaction(
         db.commit()
         raise HTTPException(status_code=400, detail="Amount mismatch")
 
+    tx.authorization_code = auth_code
+    tx.platform_transaction_id = auth_code
+    tx.paid_at = now
     tx.status = TransactionStatus.COMPLETED
     _apply_benefit(db, tx)
     db.commit()

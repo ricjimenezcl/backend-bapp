@@ -35,6 +35,9 @@ class TransbankService:
         environment = (getattr(settings, "TRANSBANK_ENVIRONMENT", "integration") or "integration").lower()
         use_integration = environment == "integration"
 
+        if not use_integration and environment not in ("production", "prod", "live"):
+            raise RuntimeError(f"Unsupported TRANSBANK_ENVIRONMENT: {environment!r}")
+
         if use_integration:
             # En modo integration se fuerzan siempre las credenciales oficiales de prueba
             # para evitar 401 por credenciales de producción seteadas en env vars

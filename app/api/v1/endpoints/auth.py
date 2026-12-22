@@ -1019,6 +1019,20 @@ async def create_web_session_from_token(
     code = (body.code or "").strip()
     token = (body.token or "").strip()
 
+    # Rate limit antes de consumir el código: 20 intercambios por IP por minuto
+    try:
+        client_ip = request.client.host if request.client else "unknown"
+        rl_key = f"rate:auth:web-session:{client_ip}"
+        if not rate_limit(rl_key, 20, 60):
+            raise HTTPException(
+                status_code=429,
+                detail="Demasiadas solicitudes. Intenta nuevamente en 1 minuto.",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass  # fail-open
+
     code_payload = None
     if code:
         code_payload = cache_get_del(f"payment-session-code:{code}")
@@ -1056,20 +1070,6 @@ async def create_web_session_from_token(
         iat = payload.get("iat")
     else:
         raise HTTPException(status_code=400, detail="Código o token requerido")
-
-    # Rate limit: 20 intercambios por IP por minuto
-    try:
-        client_ip = request.client.host if request.client else "unknown"
-        rl_key = f"rate:auth:web-session:{client_ip}"
-        if not rate_limit(rl_key, 20, 60):
-            raise HTTPException(
-                status_code=429,
-                detail="Demasiadas solicitudes. Intenta nuevamente en 1 minuto.",
-            )
-    except HTTPException:
-        raise
-    except Exception:
-        pass  # fail-open
 
     if iat:
         try:

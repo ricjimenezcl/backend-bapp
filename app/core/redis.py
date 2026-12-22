@@ -16,6 +16,12 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+try:
+    from redis.exceptions import ResponseError as _ResponseError
+except Exception:  # pragma: no cover
+    class _ResponseError(Exception):  # type: ignore[no-redef]
+        pass
+
 # --------------------------------------------------
 # Internal state
 # --------------------------------------------------
@@ -155,7 +161,16 @@ def cache_get_del(key: str) -> Optional[Any]:
     if client is None:
         return None
     try:
-        raw = getattr(client, "getdel", lambda _key: None)(key)
+        try:
+            raw = client.getdel(key)
+        except (AttributeError, _ResponseError) as exc:
+            # redis-py < 4.0 o servidor < 6.2 sin GETDEL: GET + DEL atómicos con MULTI/EXEC.
+            if isinstance(exc, _ResponseError) and "unknown command" not in str(exc).lower():
+                raise
+            pipe = client.pipeline(transaction=True)
+            pipe.get(key)
+            pipe.delete(key)
+            raw = pipe.execute()[0]
         if raw is None:
             return None
         return _deserialize(raw)
