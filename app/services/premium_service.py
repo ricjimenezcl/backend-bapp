@@ -139,7 +139,7 @@ class PremiumService:
         # Query geoespacial con PostGIS
         query = text("""
             SELECT 
-                sp.id,
+                sp.provider_id,
                 ST_Distance(
                     ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
                     ST_SetSRID(ST_MakePoint(sp.longitude, sp.latitude), 4326)::geography

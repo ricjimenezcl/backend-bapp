@@ -5,6 +5,7 @@ Handles all chat-related HTTP requests
 
 import logging
 import traceback
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status, Query, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +35,7 @@ from app.schemas.chat import (
     ConversationListResponse,
     UserBasicResponse
 )
+from app.core.redis import track_distinct_set_member
 
 router = APIRouter(tags=["chat"])
 
@@ -176,6 +178,26 @@ async def get_or_create_conversation(
                 # Fail-open when location is unavailable (400) — block only explicit PREMIUM_REQUIRED (403)
                 if pe.status_code == status.HTTP_403_FORBIDDEN:
                     raise
+
+            if not current_user.is_premium_active:
+                day_key = datetime.utcnow().strftime("%Y-%m-%d")
+                contact_key = f"contact:client:provider:v2:{current_user.id}:{day_key}"
+                now = datetime.now(timezone.utc)
+                reset = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                ttl = max(1, int((reset - now).total_seconds()))
+                allowed, contacts = track_distinct_set_member(contact_key, str(provider_id), 3, ttl)
+                if not allowed:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={
+                            "code": "DAILY_CONTACT_LIMIT_REACHED",
+                            "message": "Plan gratuito: máximo 3 proveedores distintos por día.",
+                            "contacts_today": contacts,
+                            "contact_daily_limit": 3,
+                            "contacts_remaining": 0,
+                            "reset_at": reset.isoformat(),
+                        },
+                    )
 
         service = ChatService(db)
         conversation = await service.get_or_create_conversation(

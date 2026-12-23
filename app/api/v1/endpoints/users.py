@@ -1,9 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import update, delete, select
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from app.core.database import get_db_async
-from app.core.redis import get_counter
+from app.core.redis import get_counter, get_set_count
 from app.dependencies import get_current_active_user
 from app.models.user import User, UserProfile
 from app.models.provider import Provider
@@ -34,13 +34,39 @@ async def get_my_search_stats(
     nearby/services). No aplica a PROVIDER (siempre devuelve 0).
     """
     if current_user.role != "CLIENT":
-        return {"searches_today": 0, "daily_limit": None}
+        return {
+            "searches_today": 0,
+            "daily_limit": None,
+            "contacts_today": 0,
+            "contact_daily_limit": None,
+            "contacts_remaining": None,
+            "reset_at": None,
+            "reset_in_seconds": 0,
+        }
 
     day_key = datetime.utcnow().strftime("%Y-%m-%d")
-    key = f"search:client:count:{current_user.id}:{day_key}"
-    count = get_counter(key)
-    daily_limit = None if current_user.is_premium_active else 3
-    return {"searches_today": count, "daily_limit": daily_limit}
+    search_key = f"search:client:count:{current_user.id}:{day_key}"
+    contact_key = f"contact:client:provider:v2:{current_user.id}:{day_key}"
+    searches = get_counter(search_key)
+    contacts = get_set_count(contact_key)
+
+    now = datetime.now(timezone.utc)
+    reset = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    reset_seconds = max(0, int((reset - now).total_seconds()))
+
+    is_free = not current_user.is_premium_active
+    search_limit = 3 if is_free else None
+    contact_limit = 3 if is_free else None
+
+    return {
+        "searches_today": searches,
+        "daily_limit": search_limit,
+        "contacts_today": contacts,
+        "contact_daily_limit": contact_limit,
+        "contacts_remaining": max(0, contact_limit - contacts) if contact_limit is not None else None,
+        "reset_at": reset.isoformat(),
+        "reset_in_seconds": reset_seconds,
+    }
 
 @router.get("/me", response_model=UserDetailResponse)
 async def read_user_me(

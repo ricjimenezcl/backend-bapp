@@ -276,3 +276,41 @@ def redis_healthcheck() -> bool:
         return client.get("healthcheck") == "ok"
     except Exception:
         return False
+
+
+def get_set_count(key: str) -> int:
+    """Cuenta miembros únicos de un set Redis sin modificarlo."""
+    client = _get_client()
+    if client is None:
+        return 0
+    try:
+        return int(client.scard(key) or 0)
+    except Exception as exc:
+        logger.error(f"Redis SCARD error [{key}]: {exc}")
+        return 0
+
+
+def track_distinct_set_member(key: str, member: str, limit: int, ttl: int) -> tuple[bool, int]:
+    """
+    Registra un miembro único en Redis.
+    Permite hasta `limit` miembros distintos dentro de la ventana TTL.
+    Retorna (permitido, total_actual).
+    """
+    client = _get_client()
+    if client is None:
+        return True, 0
+    try:
+        if client.sismember(key, str(member)):
+            return True, int(client.scard(key) or 0)
+        count = int(client.scard(key) or 0)
+        if count >= limit:
+            return False, count
+        client.sadd(key, str(member))
+        if count == 0:
+            client.expire(key, ttl)
+        else:
+            client.expire(key, ttl)
+        return True, int(client.scard(key) or 0)
+    except Exception as exc:
+        logger.error(f"Redis distinct contact error [{key}]: {exc}")
+        return True, 0

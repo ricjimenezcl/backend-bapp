@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, and_
 from typing import List, Optional
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, time, timedelta, timezone
 import logging
 
 from app.core.database import get_db_async
@@ -13,7 +13,7 @@ from app.models.provider import Provider, ProviderWorkingHours
 from app.schemas.booking import BookingCreate, BookingResponse, ConfirmBookingRequest
 from app.services.booking_service import BookingService
 from app.services.premium_service import PremiumService
-from app.core.redis import cache_get, cache_set, rate_limit
+from app.core.redis import cache_get, cache_set, rate_limit, track_distinct_set_member
 from app.infra.pubsub import publish_booking_event
 from app.infra.redis import invalidate_client_bookings_cache, invalidate_provider_bookings_cache, invalidate_slots_cache
 
@@ -169,6 +169,25 @@ async def create_booking(
             client_id=current_user.id,
             provider_id=booking_in.provider_id
         )
+
+        if not current_user.is_premium_active:
+            day_key = datetime.utcnow().strftime("%Y-%m-%d")
+            contact_key = f"contact:client:provider:v2:{current_user.id}:{day_key}"
+            now = datetime.now(timezone.utc)
+            reset = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            ttl = max(1, int((reset - now).total_seconds()))
+            allowed, contacts = track_distinct_set_member(contact_key, str(booking_in.provider_id), 3, ttl)
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "DAILY_CONTACT_LIMIT_REACHED",
+                        "message": "Plan gratuito: máximo 3 proveedores diarios.",
+                        "contacts_today": contacts,
+                        "contact_daily_limit": 3,
+                        "reset_at": reset.isoformat(),
+                    },
+                )
     
     logger.info(f"[BOOKING] Creating booking - Client: {current_user.id}, Provider: {booking_in.provider_id}, Service: {booking_in.service_id}")
 
