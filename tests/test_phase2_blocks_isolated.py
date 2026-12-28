@@ -49,6 +49,18 @@ class Message(Base):
     conversation = relationship(Conversation)
 
 
+class Review(Base):
+    __tablename__ = "reviews"
+    id = Column(Integer, primary_key=True)
+    provider_id = Column(Integer, ForeignKey("providers.id"))
+
+
+class ServiceProvider(Base):
+    __tablename__ = "service_providers"
+    id = Column(Integer, primary_key=True)
+    provider_id = Column(Integer, ForeignKey("providers.id"))
+
+
 def module(name, **values):
     result = types.ModuleType(name)
     result.__dict__.update(values)
@@ -159,6 +171,7 @@ class IsolatedBlocks(unittest.IsolatedAsyncioTestCase):
         dependencies = {
             'app.core.database': module('app.core.database', Base=Base, get_db_async=lambda: None, AsyncSessionLocal=self.sessions),
             'app.models.user': module('app.models.user', User=User, UserProfile=User),
+            'app.models.provider': module("app.models.provider", Provider=Provider),
             'app.services.content_filter': module('app.services.content_filter', ContentFilterService=MagicMock()),
             'app.services.premium_service': module('app.services.premium_service', PremiumService=MagicMock()),
             'app.infra.redis': module('app.infra.redis', **{name: MagicMock() for name in (
@@ -264,6 +277,118 @@ class IsolatedBlocks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(manager.broadcast_to_user.await_count, 0)
             messages, total = await self.chat.get_conversation_messages(conversation_id)
             self.assertEqual(total, 0)
+
+    async def test_report_target_resolution_and_rejection(self):
+        from enum import Enum as PyEnum
+        from fastapi import HTTPException
+
+        class ReportedEntityType(PyEnum):
+            USER = "USER"
+            REVIEW = "REVIEW"
+            SERVICE = "SERVICE"
+            CHAT_MESSAGE = "CHAT_MESSAGE"
+
+        class ReportType(PyEnum):
+            HARASSMENT = "HARASSMENT"
+
+        class ReportStatus(PyEnum):
+            PENDING = "PENDING"
+
+        class ModerationAction(PyEnum):
+            WARNING = "WARNING"
+
+        class ModerationType(PyEnum):
+            USER_WARNING = "USER_WARNING"
+
+        report_types = {
+            "app.models.report": module("app.models.report",
+                Report=MagicMock(), ReportType=ReportType, ReportStatus=ReportStatus,
+                ReportedEntityType=ReportedEntityType, ModerationAction=ModerationAction),
+            "app.models.moderation_history": module("app.models.moderation_history",
+                ModerationHistory=MagicMock(), ModerationType=ModerationType),
+            "app.schemas.report": module("app.schemas.report",
+                ReportCreate=MagicMock(), ReportResponse=MagicMock(),
+                ReportReview=MagicMock(), ReportStatsResponse=MagicMock()),
+            "app.models.review": module("app.models.review", Review=Review),
+            "app.models.provider": module("app.models.provider", Provider=Provider, ServiceProvider=ServiceProvider),
+            "app.models.chat": module("app.models.chat", ChatMessage=Message),
+        }
+
+        with patch.dict(sys.modules, report_types):
+            report_module = load("phase2_isolated_report_service", "app/services/report_service.py")
+
+        service = report_module.ReportService(AsyncMock())
+
+        def request(entity_type, entity_id, supplied=None):
+            return types.SimpleNamespace(
+                reported_entity_type=entity_type,
+                reported_entity_id=entity_id,
+                reported_user_id=supplied,
+            )
+
+        def result(value):
+            response = MagicMock()
+            response.scalar_one_or_none.return_value = value
+            return response
+
+        service.db = AsyncMock()
+        service.db.execute = AsyncMock(side_effect=[result(User(id=2))])
+        self.assertEqual(await service._resolve_report_target(1, request(ReportedEntityType.USER, 2, 2)), 2)
+
+        service.db = AsyncMock()
+        service.db.execute = AsyncMock(side_effect=[result(Review(id=10, provider_id=50)), result(2)])
+        self.assertEqual(await service._resolve_report_target(1, request(ReportedEntityType.REVIEW, 10, None)), 2)
+
+        service.db = AsyncMock()
+        service.db.execute = AsyncMock(side_effect=[result(ServiceProvider(id=20, provider_id=50)), result(2)])
+        self.assertEqual(await service._resolve_report_target(1, request(ReportedEntityType.SERVICE, 20, 2)), 2)
+
+        service.db = AsyncMock()
+        service.db.execute = AsyncMock(side_effect=[result(Message(id=30, conversation_id=7, sender_id=2))])
+        self.assertEqual(await service._resolve_report_target(1, request(ReportedEntityType.CHAT_MESSAGE, 30, 2)), 2)
+
+        service.db = AsyncMock()
+        service.db.execute = AsyncMock(side_effect=[result(User(id=1))])
+        with self.assertRaises(HTTPException) as own_error:
+            await service._resolve_report_target(1, request(ReportedEntityType.USER, 1, 1))
+        self.assertEqual(own_error.exception.status_code, 400)
+
+        service.db = AsyncMock()
+        service.db.execute = AsyncMock(side_effect=[result(None)])
+        with self.assertRaises(HTTPException) as missing_error:
+            await service._resolve_report_target(1, request(ReportedEntityType.USER, 999, None))
+        self.assertEqual(missing_error.exception.status_code, 404)
+
+        service.db = AsyncMock()
+        service.db.execute = AsyncMock(side_effect=[result(User(id=2))])
+        with self.assertRaises(HTTPException) as mismatch_error:
+            await service._resolve_report_target(1, request(ReportedEntityType.USER, 2, 3))
+        self.assertEqual(mismatch_error.exception.status_code, 400)
+
+    def test_report_stats_route_is_registered_before_dynamic_id(self):
+        import ast
+
+        path = ROOT / "app/api/v1/endpoints/reports.py"
+        tree = ast.parse(path.read_text(), filename=str(path))
+        routes = []
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in node.decorator_list:
+                if not isinstance(decorator, ast.Call):
+                    continue
+                func = decorator.func
+                if not isinstance(func, ast.Attribute) or func.attr not in ("get", "put", "delete", "post"):
+                    continue
+                if decorator.args:
+                    route = ast.literal_eval(decorator.args[0])
+                    routes.append((route, node.name, node.lineno))
+
+        stats = [(line, name) for route, name, line in routes if route == "/stats"]
+        dynamic = [(line, name) for route, name, line in routes if route == "/{report_id}" and name == "get_report_by_id"]
+        self.assertEqual(len(stats), 1)
+        self.assertEqual(len(dynamic), 1)
+        self.assertLess(stats[0][0], dynamic[0][0])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """
 Report Service - Lógica de negocio para sistema de reportes
 """
+
+from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +12,9 @@ from sqlalchemy.orm import selectinload
 from app.models.report import Report, ReportType, ReportStatus, ReportedEntityType, ModerationAction
 from app.models.user import User
 from app.models.moderation_history import ModerationHistory, ModerationType
+from app.models.provider import Provider, ServiceProvider
+from app.models.review import Review
+from app.models.chat import ChatMessage
 from app.schemas.report import ReportCreate, ReportReview, ReportResponse, ReportStatsResponse
 from fastapi import HTTPException, status
 
@@ -64,13 +69,16 @@ class ReportService:
                 detail="Daily report limit reached. Please try again tomorrow."
             )
         
+        # Resolver entidad reportada
+        resolved_user_id = await self._resolve_report_target(reporter_id, report_data)
+
         # Crear reporte
         report = Report(
             report_type=report_data.report_type,
             reported_entity_type=report_data.reported_entity_type,
             reported_entity_id=report_data.reported_entity_id,
             reporter_id=reporter_id,
-            reported_user_id=report_data.reported_user_id,
+            reported_user_id=resolved_user_id,
             description=report_data.description,
             evidence_urls=report_data.evidence_urls,
             status=ReportStatus.PENDING
@@ -272,3 +280,39 @@ class ReportService:
             reports_by_type=reports_by_type,
             reports_last_30_days=reports_last_30_days
         )
+
+    async def _resolve_report_target(self, reporter_id: int, report_data: ReportCreate) -> int | None:
+        """Valida la entidad y devuelve el usuario propietario cuando corresponde."""
+        entity_id = report_data.reported_entity_id
+        supplied_user_id = report_data.reported_user_id
+
+        if report_data.reported_entity_type == ReportedEntityType.USER:
+            user = (await self.db.execute(select(User.id).where(User.id == entity_id))).scalar_one_or_none()
+            resolved_user_id = entity_id if user is not None else None
+        elif report_data.reported_entity_type == ReportedEntityType.REVIEW:
+            review = (await self.db.execute(select(Review).where(Review.id == entity_id))).scalar_one_or_none()
+            if review is None:
+                resolved_user_id = None
+            else:
+                provider = (await self.db.execute(select(Provider.user_id).where(Provider.id == review.provider_id))).scalar_one_or_none()
+                resolved_user_id = provider
+        elif report_data.reported_entity_type == ReportedEntityType.SERVICE:
+            service = (await self.db.execute(select(ServiceProvider).where(ServiceProvider.id == entity_id))).scalar_one_or_none()
+            if service is None:
+                resolved_user_id = None
+            else:
+                provider = (await self.db.execute(select(Provider.user_id).where(Provider.id == service.provider_id))).scalar_one_or_none()
+                resolved_user_id = provider
+        elif report_data.reported_entity_type == ReportedEntityType.CHAT_MESSAGE:
+            message = (await self.db.execute(select(ChatMessage).where(ChatMessage.id == entity_id))).scalar_one_or_none()
+            resolved_user_id = message.sender_id if message is not None else None
+        else:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid reported entity")
+
+        if resolved_user_id is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reported entity not found")
+        if resolved_user_id == reporter_id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot report your own content")
+        if supplied_user_id is not None and supplied_user_id != resolved_user_id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reported user does not match entity")
+        return resolved_user_id

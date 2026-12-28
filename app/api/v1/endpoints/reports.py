@@ -26,7 +26,7 @@ async def create_report(
 ):
     """
     Crear un reporte de contenido inapropiado.
-    
+
     - El usuario actual será el reportante
     - Se valida que no haya reportes duplicados recientes (same entity, same reporter, last 24h)
     - Rate limiting: máximo 10 reportes por día por usuario
@@ -43,11 +43,30 @@ async def get_my_reports(
 ):
     """
     Obtener mis reportes enviados.
-    
+
     - Solo muestra reportes donde current_user es el reportante
     """
     service = ReportService(db)
     return await service.get_user_reports(current_user.id, status_filter)
+
+
+@router.get("/stats", response_model=ReportStatsResponse)
+async def get_report_stats(
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db_async)
+):
+    """
+    Obtener estadísticas de reportes (ADMIN ONLY).
+
+    - Total de reportes por estado
+    - Reportes por tipo
+    - Reportes en los últimos 30 días
+    """
+    if current_user.role != "ADMIN":
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    service = ReportService(db)
+    return await service.get_report_stats()
 
 
 @router.get("/{report_id}", response_model=ReportResponse)
@@ -58,23 +77,23 @@ async def get_report_by_id(
 ):
     """
     Obtener detalle de un reporte.
-    
+
     - Usuario regular: solo puede ver sus propios reportes
     - Admin/Moderador: puede ver cualquier reporte
     """
     service = ReportService(db)
     report = await service.get_report_by_id(report_id)
-    
+
     if not report:
         raise HTTPException(status_code=404, detail="Report not found")
-    
+
     # Validar permisos
     is_admin = current_user.role == "ADMIN"
     is_reporter = report.reporter_id == current_user.id
-    
+
     if not (is_admin or is_reporter):
         raise HTTPException(status_code=403, detail="Not authorized to view this report")
-    
+
     return report
 
 
@@ -86,13 +105,13 @@ async def get_reports_about_user(
 ):
     """
     Obtener reportes sobre un usuario específico (ADMIN ONLY).
-    
+
     - Solo admins pueden ver reportes sobre otros usuarios
     - Útil para revisar historial de reportes de un usuario problemático
     """
     if current_user.role != "ADMIN":
         raise HTTPException(status_code=403, detail="Admin access required")
-    
+
     service = ReportService(db)
     return await service.get_reports_about_user(user_id)
 
@@ -106,35 +125,16 @@ async def review_report(
 ):
     """
     Revisar un reporte y tomar acción (ADMIN/MODERATOR ONLY).
-    
+
     - Cambia el estado del reporte
     - Registra la acción tomada
     - Puede suspender/banear al usuario reportado según la acción
     """
     if current_user.role not in ["ADMIN", "MODERATOR"]:
         raise HTTPException(status_code=403, detail="Moderator access required")
-    
+
     service = ReportService(db)
     return await service.review_report(report_id, current_user.id, review_data)
-
-
-@router.get("/stats", response_model=ReportStatsResponse)
-async def get_report_stats(
-    current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db_async)
-):
-    """
-    Obtener estadísticas de reportes (ADMIN ONLY).
-    
-    - Total de reportes por estado
-    - Reportes por tipo
-    - Reportes en los últimos 30 días
-    """
-    if current_user.role != "ADMIN":
-        raise HTTPException(status_code=403, detail="Admin access required")
-    
-    service = ReportService(db)
-    return await service.get_report_stats()
 
 
 @router.delete("/{report_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -145,17 +145,17 @@ async def cancel_report(
 ):
     """
     Cancelar un reporte (solo si es el reportante y está PENDING).
-    
+
     - Solo el usuario que hizo el reporte puede cancelarlo
     - Solo si está en estado PENDING
     """
     service = ReportService(db)
     success = await service.cancel_report(report_id, current_user.id)
-    
+
     if not success:
         raise HTTPException(
-            status_code=400, 
+            status_code=400,
             detail="Cannot cancel report (not found, not yours, or already reviewed)"
         )
-    
+
     return None
