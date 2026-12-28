@@ -3,7 +3,9 @@ WebSocket Endpoints for FASE 2 - Real-time Chat
 Handles WebSocket connections for chat and notifications
 """
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query, Depends
+from __future__ import annotations
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from jose import JWTError, jwt
 import json
@@ -14,6 +16,7 @@ import re
 from app.core.database import get_db_async
 from app.core.config import settings
 from app.services.chat_service import ChatService
+from app.services.block_service import BlockService, ChatUnavailable
 from app.services.content_filter import ContentFilterService
 from app.services.notification_service import NotificationService
 from app.api.websocket.connection_manager import connection_manager
@@ -22,6 +25,7 @@ from app.core.redis import rate_limit, cache_get
 from sqlalchemy.future import select
 from app.models.user import User
 from app.models.provider import Provider
+from app.models.chat import ChatMessage
 
 router = APIRouter(prefix="/ws", tags=["websocket"])
 logger = logging.getLogger(__name__)
@@ -165,6 +169,8 @@ async def websocket_unified_endpoint(
     # 6. Loop principal
     try:
         while True:
+            # Do not keep a transaction/connection checked out during socket idle time.
+            await db.commit()
             try:
                 data = await asyncio.wait_for(websocket.receive_text(), timeout=30)
             except asyncio.TimeoutError:
@@ -195,6 +201,23 @@ async def websocket_unified_endpoint(
                 conversation_id = msg.get("conversation_id")
                 if not conversation_id:
                     continue
+
+                # Authorization is evaluated for every chat event, not only join.
+                # In particular this checks fresh DB state on already-open sockets.
+                if msg_type in ("join", "message", "typing", "read"):
+                    try:
+                        conv = await chat_service.get_conversation_by_id(conversation_id)
+                        if conv is None:
+                            raise ChatUnavailable()
+                        await BlockService(db).conversation_participants(conv, user_id)
+                    except ChatUnavailable:
+                        await db.rollback()
+                        await websocket.send_json({"channel": "chat", "type": "error", "code": "CHAT_UNAVAILABLE", "conversation_id": conversation_id})
+                        continue
+                    except Exception:
+                        await db.rollback()
+                        await websocket.send_json({"channel": "chat", "type": "error", "code": "CHAT_UNAVAILABLE", "conversation_id": conversation_id})
+                        continue
 
                 if msg_type == "join":
                     try:
@@ -319,6 +342,8 @@ async def websocket_unified_endpoint(
                                         "channel": "notification",
                                     },
                                 )
+                    except ChatUnavailable:
+                        await websocket.send_json({"channel": "chat", "type": "error", "code": "CHAT_UNAVAILABLE", "conversation_id": conversation_id})
                     except Exception as e:
                         logger.error(f"WS /unified message error: {e}")
 
@@ -343,7 +368,11 @@ async def websocket_unified_endpoint(
                 elif msg_type == "read":
                     try:
                         message_id = (msg.get("data") or {}).get("message_id")
-                        if message_id:
+                        if message_id and (await db.execute(select(ChatMessage.id).where(
+                            ChatMessage.id == message_id,
+                            ChatMessage.conversation_id == conversation_id,
+                            ChatMessage.sender_id != user_id,
+                        ))).scalar_one_or_none() is not None:
                             await chat_service.mark_message_as_read(message_id)
                             await connection_manager.broadcast_to_chat_room(
                                 conversation_id,
@@ -420,10 +449,7 @@ async def websocket_chat_endpoint(
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Conversation not found")
             return
         
-        if user_id not in [conversation.client_id, conversation.provider_id]:
-            logger.error(f"WebSocket chat: User {user_id} not participant in conversation {conversation_id}")
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="User not participant")
-            return
+        client_user_id, provider_user_id = await BlockService(db).conversation_participants(conversation, user_id)
         
     except Exception as e:
         logger.error(f"Error verifying conversation: {str(e)}")
@@ -435,7 +461,7 @@ async def websocket_chat_endpoint(
     await connection_manager.connect_to_chat_room(websocket, user_id, conversation_id)
     
     # Notify other participants that user joined
-    other_user_id = conversation.provider_id if user_id == conversation.client_id else conversation.client_id
+    other_user_id = provider_user_id if user_id == client_user_id else client_user_id
     presence_message = connection_manager.format_presence_update(user_id, "online")
     await connection_manager.broadcast_to_chat_room(
         conversation_id,
@@ -447,6 +473,8 @@ async def websocket_chat_endpoint(
     
     try:
         while True:
+            # End the preceding event's transaction before waiting for the next event.
+            await db.commit()
             # Receive message with timeout — si no hay actividad en 30s, enviar server ping
             try:
                 data = await asyncio.wait_for(websocket.receive_text(), timeout=30)
@@ -462,6 +490,17 @@ async def websocket_chat_endpoint(
 
             message_type = message_data.get('type', 'message')
             payload = message_data.get('data', {})
+
+            if message_type in ('message', 'typing', 'read', 'presence'):
+                try:
+                    current_conversation = await chat_service.get_conversation_by_id(conversation_id)
+                    if current_conversation is None:
+                        raise ChatUnavailable()
+                    await BlockService(db).conversation_participants(current_conversation, user_id)
+                except Exception:
+                    await db.rollback()
+                    await websocket.send_json({'type': 'error', 'code': 'CHAT_UNAVAILABLE'})
+                    continue
             
             if message_type == 'message':
                 # Handle chat message
@@ -559,6 +598,8 @@ async def websocket_chat_endpoint(
                     
                     logger.info(f"✓ Message sent in room {conversation_id}: {msg.id}")
                     
+                except ChatUnavailable:
+                    await websocket.send_json({'type': 'error', 'code': 'CHAT_UNAVAILABLE'})
                 except Exception as e:
                     logger.error(f"Error sending message: {str(e)}")
                     error_response = {
@@ -593,7 +634,11 @@ async def websocket_chat_endpoint(
                 try:
                     message_id = payload.get('message_id')
                     
-                    if message_id:
+                    if message_id and (await db.execute(select(ChatMessage.id).where(
+                        ChatMessage.id == message_id,
+                        ChatMessage.conversation_id == conversation_id,
+                        ChatMessage.sender_id != user_id,
+                    ))).scalar_one_or_none() is not None:
                         await chat_service.mark_message_as_read(message_id)
                         
                         response = {
@@ -631,13 +676,6 @@ async def websocket_chat_endpoint(
     except WebSocketDisconnect:
         connection_manager.disconnect(websocket, user_id)
         connection_manager.disconnect_from_chat_room(websocket, user_id, conversation_id)
-        
-        # Notify other participants that user left
-        presence_message = connection_manager.format_presence_update(user_id, "offline")
-        await connection_manager.broadcast_to_chat_room(
-            conversation_id,
-            presence_message
-        )
         
         logger.info(f"✓ User {user_id} disconnected from chat room {conversation_id}")
     

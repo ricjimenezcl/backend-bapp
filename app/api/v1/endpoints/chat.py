@@ -19,6 +19,7 @@ from app.models.user import User, UserProfile
 from app.models.provider import Provider
 from app.models.chat import ChatConversation as Conversation, ChatMessage  # Import with alias
 from app.services.chat_service import ChatService
+from app.services.block_service import BlockService, ChatUnavailable
 from app.services.content_filter import ContentFilterService
 from app.services.premium_service import PremiumService
 from app.infra.redis import get_chat_messages_cache, set_chat_messages_cache
@@ -153,6 +154,9 @@ async def get_or_create_conversation(
                 detail=f"Proveedor con ID {provider_id} no encontrado"
             )
 
+            # Check before consuming premium/contact quotas; the service rechecks under lock.
+            await BlockService(db).require_available(current_user.id, provider.user_id)
+
         # Check if conversation already exists — if yes, skip premium check
         from app.models.chat import ChatConversation
         from sqlalchemy import and_
@@ -219,6 +223,8 @@ async def get_or_create_conversation(
             provider=None,  # Placeholder - relationships loaded but not needed for now
             messages=[]  # Placeholder - messages loaded but not needed for now
         )
+    except ChatUnavailable:
+        raise HTTPException(status_code=403, detail={"code": "CHAT_UNAVAILABLE"})
     except HTTPException:
         raise  # Re-raise HTTP exceptions
     except Exception as e:
@@ -357,6 +363,17 @@ async def get_conversation(
 
 # ==================== Message Endpoints ====================
 
+async def require_conversation_reader(db, conversation_id, user_id):
+    conversation = await ChatService(db).get_conversation_by_id(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    provider_user_id = (await db.execute(
+        select(Provider.user_id).where(Provider.id == conversation.provider_id)
+    )).scalar_one_or_none()
+    if user_id not in (conversation.client_id, provider_user_id):
+        raise HTTPException(status_code=403, detail="Not authorized to access this conversation")
+    return conversation
+
 @router.get("/conversations/{conversation_id}/messages", response_model=List[MessageResponse])
 async def get_messages(
     conversation_id: int,
@@ -459,6 +476,8 @@ async def send_message(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Not authorized to send messages in this conversation"
             )
+
+        await BlockService(db).conversation_participants(conversation, current_user.id)
 
         # Backend source of truth: validar contenido ofensivo antes de guardar/enviar.
         filter_service = ContentFilterService(db)
@@ -584,7 +603,7 @@ async def send_message(
                             select(ChatMessage).where(ChatMessage.id == new_message_id)
                         )).scalar_one_or_none()
 
-                        if bg_recipient and bg_sender and bg_conversation and bg_message:
+                        if bg_recipient and bg_sender and bg_conversation and bg_message and not await BlockService(bg_db).is_blocked(sender_user_id, recipient_user_id):
                             dispatcher = NotificationDispatcher(bg_db)
                             await dispatcher.dispatch_chat_message(
                                 message=bg_message,
@@ -617,6 +636,8 @@ async def send_message(
             sender=sender_data
         )
         return response
+    except ChatUnavailable:
+        raise HTTPException(status_code=403, detail={"code": "CHAT_UNAVAILABLE"})
     except HTTPException as e:
         raise
     except Exception as e:
@@ -661,6 +682,7 @@ async def mark_conversation_read(
 ):
     """Marca todos los mensajes de una conversación como leídos (alias PUT de /read-all)."""
     try:
+        await require_conversation_reader(db, conversation_id, current_user.id)
         service = ChatService(db)
         count = await service.mark_conversation_messages_as_read(
             conversation_id=conversation_id,
@@ -668,6 +690,8 @@ async def mark_conversation_read(
         )
         invalidate_chat_cache(conversation_id, [current_user.id])
         return {"status": "success", "marked_read": count}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
@@ -680,6 +704,7 @@ async def mark_all_messages_as_read(
 ):
     """Mark all messages in a conversation as read for the current user"""
     try:
+        await require_conversation_reader(db, conversation_id, current_user.id)
         service = ChatService(db)
         count = await service.mark_conversation_messages_as_read(
             conversation_id=conversation_id,
@@ -687,6 +712,8 @@ async def mark_all_messages_as_read(
         )
         invalidate_chat_cache(conversation_id, [current_user.id])
         return {"status": "success", "marked_read": count}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -702,6 +729,12 @@ async def mark_message_as_read(
 ):
     """Mark a message as read"""
     try:
+        message = (await db.execute(select(ChatMessage).where(ChatMessage.id == message_id))).scalar_one_or_none()
+        if message is None:
+            raise HTTPException(status_code=404, detail="Message not found")
+        await require_conversation_reader(db, message.conversation_id, current_user.id)
+        if message.sender_id == current_user.id:
+            raise HTTPException(status_code=403, detail="Cannot mark own message as read")
         service = ChatService(db)
         success = await service.mark_message_as_read(message_id)
         

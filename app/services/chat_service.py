@@ -12,6 +12,8 @@ from sqlalchemy import func
 
 from app.models.chat import ChatConversation, ChatMessage
 from app.models.user import User
+from app.models.provider import Provider
+from app.services.block_service import BlockService, ChatUnavailable
 
 
 class ChatService:
@@ -29,6 +31,12 @@ class ChatService:
     ) -> ChatConversation:
         """Get existing conversation or create new one"""
         try:
+            provider_user_id = (await self.db.execute(
+                select(Provider.user_id).where(Provider.id == provider_id)
+            )).scalar_one_or_none()
+            if provider_user_id is None:
+                raise ChatUnavailable()
+            await BlockService(self.db).require_available(client_id, provider_user_id, lock=True)
             # Check if conversation exists
             result = await self.db.execute(
                 select(ChatConversation).where(
@@ -54,6 +62,9 @@ class ChatService:
             
             return new_conversation
             
+        except ChatUnavailable:
+            await self.db.rollback()
+            raise
         except Exception as e:
             await self.db.rollback()
             raise Exception(f"Error creating/getting conversation: {str(e)}")
@@ -158,21 +169,7 @@ class ChatService:
             if not conversation:
                 raise ValueError("Conversation not found")
 
-            # Validar correctamente para proveedores y clientes
-            is_participant = False
-            if sender_id == conversation.client_id:
-                is_participant = True
-            else:
-                # Si es proveedor, buscar provider_id
-                from app.models.provider import Provider
-                provider = await self.db.execute(
-                    select(Provider).where(Provider.user_id == sender_id)
-                )
-                provider = provider.scalar_one_or_none()
-                if provider and provider.id == conversation.provider_id:
-                    is_participant = True
-            if not is_participant:
-                raise ValueError("User is not a participant in this conversation")
+            await BlockService(self.db).conversation_participants(conversation, sender_id, lock=True)
 
             # Create message
             message = ChatMessage(
@@ -200,6 +197,9 @@ class ChatService:
 
             return message
             
+        except ChatUnavailable:
+            await self.db.rollback()
+            raise
         except Exception as e:
             await self.db.rollback()
             raise Exception(f"Error sending message: {str(e)}")
