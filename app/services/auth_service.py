@@ -223,16 +223,19 @@ class AuthService:
                 detail=EMAIL_ALREADY_REGISTERED
             )
         
-        # Verificar si el teléfono ya existe en perfiles de cliente
-        result = await self.db.execute(
-            select(UserProfile).where(func.replace(func.trim(UserProfile.phone), ' ', '') == (normalized_phone.replace(' ', '') if normalized_phone else None))
-        )
-        existing_profile = result.scalar_one_or_none()
-        if existing_profile:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=PHONE_ALREADY_REGISTERED
+        # Verificar si el teléfono ya existe en perfiles de cliente (solo si se informó uno:
+        # comparar contra NULL coincidiría con todos los perfiles sin teléfono)
+        if normalized_phone:
+            result = await self.db.execute(
+                select(UserProfile.id).where(
+                    func.replace(func.trim(UserProfile.phone), ' ', '') == normalized_phone.replace(' ', '')
+                ).limit(1)
             )
+            if result.scalar_one_or_none() is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=PHONE_ALREADY_REGISTERED
+                )
         
         # Crear usuario CLIENTE
         hashed_password = self.get_password_hash(client_data.password)
