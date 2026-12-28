@@ -154,8 +154,8 @@ async def get_or_create_conversation(
                 detail=f"Proveedor con ID {provider_id} no encontrado"
             )
 
-            # Check before consuming premium/contact quotas; the service rechecks under lock.
-            await BlockService(db).require_available(current_user.id, provider.user_id)
+        # Check before consuming premium/contact quotas; the service rechecks under lock.
+        await BlockService(db).require_available(current_user.id, provider.user_id)
 
         # Check if conversation already exists — if yes, skip premium check
         from app.models.chat import ChatConversation

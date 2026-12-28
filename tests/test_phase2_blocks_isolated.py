@@ -185,6 +185,20 @@ class IsolatedBlocks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(error.exception.detail, {'code': 'CHAT_UNAVAILABLE'})
             self.assertEqual((await self.chat.get_conversation_messages(conversation_id))[1], 0)
 
+            # A blocked pair with no existing conversation must not consume contact quota.
+            await self.blocks.create(3, 2)
+            premium = MagicMock()
+            premium.validate_provider_access = AsyncMock()
+            http.PremiumService = MagicMock(return_value=premium)
+            http.track_distinct_set_member = MagicMock(return_value=(True, 1))
+            with self.assertRaises(HTTPException) as error:
+                await http.get_or_create_conversation(
+                    50, types.SimpleNamespace(id=3, role='CLIENT', is_premium_active=False), self.db
+                )
+            self.assertEqual(error.exception.detail, {'code': 'CHAT_UNAVAILABLE'})
+            premium.validate_provider_access.assert_not_awaited()
+            http.track_distinct_set_member.assert_not_called()
+
     async def test_both_open_sockets_recheck_and_refuse_without_broadcast(self):
         from fastapi import WebSocketDisconnect
 
