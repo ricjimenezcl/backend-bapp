@@ -70,15 +70,12 @@ class FaceMatchingService:
         """
         try:
             logger.info(f"[FACE_MATCH] ========== STARTING FACE VERIFICATION ==========")
-            logger.info(f"[FACE_MATCH] Selfie URL: {selfie_url[:50]}...")
-            logger.info(f"[FACE_MATCH] ID Document URL: {id_document_url[:50]}...")
             
             # Step 1: Download images
             logger.info(f"[FACE_MATCH] Step 1: Downloading images...")
             selfie_image = await FaceMatchingService._download_image(selfie_url)
             id_image = await FaceMatchingService._download_image(id_document_url)
-            logger.info(f"[FACE_MATCH]   ✓ Selfie: {selfie_image.shape}")
-            logger.info(f"[FACE_MATCH]   ✓ ID Document: {id_image.shape}")
+            logger.info("[FACE_MATCH] Source images downloaded")
             
             # Step 2: Extract faces from both images
             logger.info(f"[FACE_MATCH] Step 2: Extracting face regions...")
@@ -90,6 +87,11 @@ class FaceMatchingService:
                 id_image,
                 "ID_DOCUMENT"
             )
+
+            if selfie_meta.get("error_type") or id_meta.get("error_type"):
+                return False, Decimal("0.00"), {
+                    "error_type": "FaceExtractionUnavailable"
+                }
             
             # Step 3: Validate that faces were detected
             logger.info(f"[FACE_MATCH] Step 3: Validating face detection...")
@@ -113,16 +115,12 @@ class FaceMatchingService:
                     "id_metadata": id_meta
                 }
             
-            logger.info(f"[FACE_MATCH]   ✓ Selfie faces found: {len(selfie_faces)}")
-            logger.info(f"[FACE_MATCH]   ✓ ID Document faces found: {len(id_faces)}")
             
             # Step 4: Select best face from each image
             logger.info(f"[FACE_MATCH] Step 4: Selecting best face from each image...")
             selfie_face = selfie_faces[0]  # Use largest/most confident face
             id_face = id_faces[0]
             
-            logger.info(f"[FACE_MATCH]   ✓ Selfie face size: {selfie_face.shape}")
-            logger.info(f"[FACE_MATCH]   ✓ ID Document face size: {id_face.shape}")
             
             # Step 5: Perform face verification on cropped images
             logger.info(f"[FACE_MATCH] Step 5: Comparing faces with {FaceMatchingService.MODEL_CHOICE}...")
@@ -141,12 +139,7 @@ class FaceMatchingService:
             confidence_score = max(0, (1 - distance) * 100)
             is_match = confidence_score >= FaceMatchingService.FACE_MATCH_THRESHOLD
             
-            logger.info(f"[FACE_MATCH] Step 6: Verification Results")
-            logger.info(f"[FACE_MATCH]   - Distance: {distance:.4f}")
-            logger.info(f"[FACE_MATCH]   - Confidence: {confidence_score:.2f}%")
-            logger.info(f"[FACE_MATCH]   - Threshold: {FaceMatchingService.FACE_MATCH_THRESHOLD}%")
-            logger.info(f"[FACE_MATCH]   - Match: {'✓ YES' if is_match else '✗ NO'}")
-            logger.info(f"[FACE_MATCH] ========== VERIFICATION COMPLETE ==========")
+            logger.info("[FACE_MATCH] Comparison completed")
             
             return is_match, Decimal(str(round(confidence_score, 2))), {
                 "distance": float(distance),
@@ -162,9 +155,8 @@ class FaceMatchingService:
             }
         
         except Exception as e:
-            logger.error(f"[FACE_MATCH] ✗ ERROR during verification: {str(e)}", exc_info=True)
+            logger.error("[FACE_MATCH] Verification failed: %s", type(e).__name__)
             return False, Decimal("0.00"), {
-                "error": str(e),
                 "error_type": type(e).__name__
             }
     
@@ -197,7 +189,6 @@ class FaceMatchingService:
                     "message": "No faces detected"
                 }
             
-            logger.info(f"[FACE_MATCH] Found {len(faces_data)} face(s) in {image_type}")
             
             # Process detected faces
             cropped_faces = []
@@ -220,10 +211,6 @@ class FaceMatchingService:
                 face_size = min(w, h)
                 face_sizes.append(face_size)
                 
-                logger.debug(
-                    f"[FACE_MATCH]   Face {idx+1}: "
-                    f"Position({x},{y}), Size({w}x{h}), Confidence({confidence:.2f})"
-                )
                 
                 # Validate face size
                 if face_size < FaceMatchingService.MIN_FACE_SIZE:
@@ -244,7 +231,6 @@ class FaceMatchingService:
                 
                 if cropped_face.size > 0:
                     cropped_faces.append(cropped_face)
-                    logger.debug(f"[FACE_MATCH]   ✓ Face {idx+1} extracted: {cropped_face.shape}")
             
             # Sort by size (largest first) and return
             # This ensures we always use the largest/main face in the image
@@ -263,17 +249,7 @@ class FaceMatchingService:
                     )
                 ]
                 
-                # Log which faces were selected
                 sorted_sizes = sorted(face_sizes, reverse=True)
-                logger.info(
-                    f"[FACE_MATCH] Sorted faces by size (largest first): "
-                    f"{sorted_sizes[:3]}px (showing top 3)"
-                )
-                if sorted_faces:
-                    logger.info(
-                        f"[FACE_MATCH] Using largest face: {sorted_sizes[0]}px "
-                        f"from {len(sorted_faces)} total faces"
-                    )
                 
                 metadata = {
                     "count": len(sorted_faces),
@@ -293,12 +269,8 @@ class FaceMatchingService:
         
 
         except Exception as e:
-            logger.error(
-                f"[FACE_MATCH] Error extracting faces from {image_type}: {str(e)}",
-                exc_info=True
-            )
+            logger.error("[FACE_MATCH] Face extraction failed: %s", type(e).__name__)
             return [], {
-                "error": str(e),
                 "error_type": type(e).__name__
             }
     
@@ -308,12 +280,10 @@ class FaceMatchingService:
         try:
             import time
             logger.info(f"[FACE_MATCH] [DOWNLOAD] Starting download from URL...")
-            logger.info(f"[FACE_MATCH] [DOWNLOAD] URL: {url[:80]}...")
-            
             start_time = time.time()
             response = requests.get(url, timeout=30)
             download_time = time.time() - start_time
-            logger.info(f"[FACE_MATCH] [DOWNLOAD] Downloaded ({download_time:.2f}s, {len(response.content)} bytes)")
+            logger.info("[FACE_MATCH] [DOWNLOAD] Image downloaded in %.2fs", download_time)
             
             response.raise_for_status()
             
@@ -327,11 +297,11 @@ class FaceMatchingService:
             
             logger.info(f"[FACE_MATCH] [DOWNLOAD] Converting to numpy array...")
             image_array = np.array(image)
-            logger.info(f"[FACE_MATCH] [DOWNLOAD] ✓ Complete. Shape: {image_array.shape}")
+            logger.info("[FACE_MATCH] [DOWNLOAD] Image prepared")
             return image_array
         
         except Exception as e:
-            logger.error(f"[FACE_MATCH] [DOWNLOAD] ✗ Failed: {str(e)}")
+            logger.error("[FACE_MATCH] [DOWNLOAD] Failed: %s", type(e).__name__)
             raise
     
     @staticmethod
@@ -356,7 +326,7 @@ class FaceMatchingService:
             return f"data:image/jpeg;base64,{base64_str}"
         
         except Exception as e:
-            logger.error(f"[FACE_MATCH] Failed to convert face to base64: {str(e)}")
+            logger.error("[FACE_MATCH] Face preview conversion failed: %s", type(e).__name__)
             raise
     
     @staticmethod
@@ -395,8 +365,6 @@ class FaceMatchingService:
             )
             extract_time = time.time() - start_extract
             logger.info(f"[FACE_MATCH_PREVIEW] Step 2: ✓ Extracted ({extract_time:.2f}s)")
-            logger.info(f"[FACE_MATCH_PREVIEW]   - Selfie faces: {len(selfie_faces)}")
-            logger.info(f"[FACE_MATCH_PREVIEW]   - ID faces: {len(id_faces)}")
             
             # Convert to base64 for display
             logger.info(f"[FACE_MATCH_PREVIEW] Step 3: Converting to base64...")
@@ -418,7 +386,7 @@ class FaceMatchingService:
                     )
                     logger.info(f"[FACE_MATCH_PREVIEW]   ✓ Selfie preview created")
                 except Exception as e:
-                    logger.warning(f"[FACE_MATCH_PREVIEW]   ✗ Failed to create selfie preview: {e}")
+                    logger.warning("[FACE_MATCH_PREVIEW] Selfie preview unavailable: %s", type(e).__name__)
             
             if id_faces:
                 try:
@@ -428,27 +396,25 @@ class FaceMatchingService:
                     )
                     logger.info(f"[FACE_MATCH_PREVIEW]   ✓ ID document preview created")
                 except Exception as e:
-                    logger.warning(f"[FACE_MATCH_PREVIEW]   ✗ Failed to create ID preview: {e}")
+                    logger.warning("[FACE_MATCH_PREVIEW] ID preview unavailable: %s", type(e).__name__)
             
             b64_time = time.time() - start_b64
             logger.info(f"[FACE_MATCH_PREVIEW] Step 3: ✓ Converted ({b64_time:.2f}s)")
             
             total_time = time.time() - time.time()  # Will be negative but we want elapsed
             logger.info(f"[FACE_MATCH_PREVIEW] ========== END (SUCCESS) ==========")
-            logger.info(f"[FACE_MATCH_PREVIEW] Selfie preview: {'✓' if preview_data['selfie'] else '✗'}")
-            logger.info(f"[FACE_MATCH_PREVIEW] ID preview: {'✓' if preview_data['id_document'] else '✗'}")
             
             return preview_data
         
         except Exception as e:
             logger.error(f"[FACE_MATCH_PREVIEW] ========== END (ERROR) ==========")
-            logger.error(f"[FACE_MATCH_PREVIEW] Error getting face previews: {str(e)}", exc_info=True)
+            logger.error("[FACE_MATCH_PREVIEW] Preview processing failed: %s", type(e).__name__)
             return {
                 "selfie": None,
                 "id_document": None,
                 "selfie_detected": False,
                 "id_detected": False,
-                "error": str(e)
+                "error": "Face preview unavailable"
             }
     
     @staticmethod
@@ -469,12 +435,11 @@ class FaceMatchingService:
             )
             
             has_face = len(faces) > 0
-            logger.debug(f"[FACE_MATCH] Faces detected: {len(faces)}")
             
             return has_face
         
         except Exception as e:
-            logger.warning(f"[FACE_MATCH] Error detecting faces: {str(e)}")
+            logger.warning("[FACE_MATCH] Face detection failed: %s", type(e).__name__)
             return False
     
     @staticmethod
@@ -503,5 +468,5 @@ class FaceMatchingService:
             return True, "Image is valid"
         
         except Exception as e:
-            logger.error(f"[FACE_MATCH] Error validating image: {str(e)}")
+            logger.error("[FACE_MATCH] Image validation failed: %s", type(e).__name__)
             return False, f"Validation error: {str(e)}"

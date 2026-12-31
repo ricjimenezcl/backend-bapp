@@ -205,6 +205,10 @@ async def validate_identity(
     Recibe documento y selfie, sube a Cloudinary y actualiza el estado del proveedor a 'pending'.
     Solo el proveedor dueño del perfil puede ejecutar esta acción.
     """
+    raise HTTPException(
+        status_code=503,
+        detail="Identity verification is temporarily unavailable"
+    )
     result = await db.execute(select(Provider).where(Provider.id == provider_id))
     provider = result.scalar_one_or_none()
     if not provider:

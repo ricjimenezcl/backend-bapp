@@ -35,6 +35,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 
+def reject_paused_identity_verification() -> None:
+    """Fail closed until the identity verification pipeline is approved."""
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Identity verification is temporarily unavailable"
+    )
+
+
+def reject_paused_identity_document(document_type: str) -> None:
+    if document_type.strip().upper() in {"SELFIE", "IDENTITY_DOCUMENT", "BACKGROUND_CHECK"}:
+        reject_paused_identity_verification()
+
+
 def _normalize_ocr_text(text: str) -> str:
     return (
         (text or "")
@@ -149,11 +162,10 @@ async def _extract_run_with_textract(file_bytes: bytes) -> Tuple[Optional[str], 
 
         full_text = "\n".join(lines)
         run = _extract_run_from_text(full_text)
-        logger.info("[TEXTRACT] RUN detectado: %s", run)
-        logger.info("[TEXTRACT] Texto extraído: %s", full_text[:500])
+        logger.info("[TEXTRACT] OCR completed; run_detected=%s", bool(run))
         return run, full_text
     except (BotoCoreError, ClientError) as exc:
-        logger.error("[TEXTRACT] Error de AWS Textract: %s", exc, exc_info=True)
+        logger.error("[TEXTRACT] Request failed: %s", type(exc).__name__)
         raise RuntimeError(f"AWS Textract failed: {exc}") from exc
 
 
@@ -180,6 +192,8 @@ async def generate_upload_signature(
     Args:
         document_type: IDENTITY_DOCUMENT, SELFIE, BACKGROUND_CHECK o PORTFOLIO
     """
+
+    reject_paused_identity_document(document_type)
     
     try:
         logger.info(f"[DEBUG] generate_upload_signature called for user: {current_user.email}, ID: {current_user.id}")
@@ -258,13 +272,8 @@ async def extract_run(
     """
     del db
     try:
-        logger.info(
-            "[EXTRACT_RUN] Request: user_id=%s, document_type=%s, side=%s, filename=%s",
-            current_user.id,
-            document_type,
-            side,
-            file.filename,
-        )
+        reject_paused_identity_verification()
+        logger.info("[EXTRACT_RUN] Request received")
 
         file_bytes = await file.read()
         if not file_bytes:
@@ -272,7 +281,7 @@ async def extract_run(
 
         run, extracted_text = await _extract_run_with_textract(file_bytes)
         if not run:
-            logger.warning("[EXTRACT_RUN] No se detectó RUN con Textract. Texto: %s", extracted_text[:1000])
+            logger.warning("[EXTRACT_RUN] RUN not detected")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="No se pudo detectar el RUN en la cédula.",
@@ -286,21 +295,21 @@ async def extract_run(
             "side": side,
         }
 
-        logger.info("[EXTRACT_RUN] RUN extraído con éxito: %s", run)
+        logger.info("[EXTRACT_RUN] Extraction completed")
         return result
     except HTTPException:
         raise
     except RuntimeError as exc:
-        logger.warning("[EXTRACT_RUN] Textract no disponible: %s", exc)
+        logger.warning("[EXTRACT_RUN] Textract unavailable: %s", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AWS Textract no disponible en este momento.",
         ) from exc
     except Exception as exc:
-        logger.error("[EXTRACT_RUN] Error inesperado: %s", exc, exc_info=True)
+        logger.error("[EXTRACT_RUN] Processing failed: %s", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"No se pudo procesar el documento: {exc}",
+            detail="No se pudo procesar el documento.",
         ) from exc
 
 
@@ -323,12 +332,11 @@ async def upload_document_signed(
         document_type: IDENTITY_DOCUMENT, SELFIE, or BACKGROUND_CHECK
         file: Document file to upload
     """
+
+    reject_paused_identity_document(document_type)
     
     try:
-        logger.info(f"[UPLOAD_SIGNED] Backend upload for user {current_user.id}")
-        logger.info(f"  - Type: {document_type}")
-        logger.info(f"  - File: {file.filename}")
-        logger.info(f"  - Content-Type: {file.content_type}")
+        logger.info("[UPLOAD_SIGNED] Upload request received")
         
         # Verify user is a provider
         result = await db.execute(
@@ -358,7 +366,7 @@ async def upload_document_signed(
             file_size=file_size
         )
         
-        logger.info(f"[UPLOAD_SIGNED_SUCCESS] Document saved: {document.id}")
+        logger.info("[UPLOAD_SIGNED_SUCCESS] Document saved")
         
         return UserDocumentResponse(
             id=document.id,
@@ -374,10 +382,10 @@ async def upload_document_signed(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"[UPLOAD_SIGNED_ERROR] Failed: {str(e)}", exc_info=True)
+        logger.error("[UPLOAD_SIGNED_ERROR] Failed: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Upload failed: {str(e)}"
+            detail="Upload failed"
         )
 
 
@@ -406,12 +414,11 @@ async def save_document_reference(
         file_size: File size in bytes
         mime_type: MIME type (e.g., image/jpeg)
     """
+
+    reject_paused_identity_document(document_type)
     
     try:
-        logger.info(f"[SAVE_DOCUMENT] Saving document for user {current_user.id}")
-        logger.info(f"  - Type: {document_type}")
-        logger.info(f"  - Cloudinary ID: {cloudinary_public_id}")
-        logger.info(f"  - File size: {file_size} bytes")
+        logger.info("[SAVE_DOCUMENT] Request received")
         
         service = DocumentService(db)
         
@@ -429,13 +436,13 @@ async def save_document_reference(
         await db.commit()
         await db.refresh(document)
         
-        logger.info(f"[SAVE_DOCUMENT] Document saved successfully - ID: {document.id}")
+        logger.info("[SAVE_DOCUMENT] Document reference saved")
         return document
     
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Failed to save document: {str(e)}")
+        logger.error("[SAVE_DOCUMENT] Failed: %s", type(e).__name__)
         await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -477,10 +484,10 @@ async def initiate_face_verification(
         "id_document_id": 2
     }
     """
+
+    reject_paused_identity_verification()
     
-    logger.info(f"[INITIATE_VERIFICATION] Request from user {current_user.id}")
-    logger.info(f"  - Selfie doc: {request_data.selfie_document_id}")
-    logger.info(f"  - ID doc: {request_data.id_document_id}")
+    logger.info("[INITIATE_VERIFICATION] Request received")
     
     # Check if user is a provider
     result = await db.execute(
@@ -489,7 +496,7 @@ async def initiate_face_verification(
     provider = result.scalar_one_or_none()
     
     if not provider:
-        logger.warning(f"[INITIATE_VERIFICATION] User {current_user.id} is not a provider")
+        logger.warning("[INITIATE_VERIFICATION] Non-provider request denied")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only providers can initiate verification"
@@ -499,6 +506,7 @@ async def initiate_face_verification(
         service = DocumentService(db)
         verification = await service.initiate_face_verification(
             provider_id=provider.id,
+            user_id=current_user.id,
             selfie_document_id=request_data.selfie_document_id,
             id_document_id=request_data.id_document_id
         )
@@ -515,11 +523,11 @@ async def initiate_face_verification(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"[INITIATE_VERIFICATION_ERROR] Failed: {str(e)}", exc_info=True)
+        logger.error("[INITIATE_VERIFICATION_ERROR] Failed: %s", type(e).__name__)
         await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to initiate verification: {str(e)}"
+            detail="Failed to initiate verification"
         )
 
 
@@ -546,21 +554,36 @@ async def get_face_preview(
     }
     """
     try:
+        reject_paused_identity_verification()
         import asyncio
         
         logger.info(f"[FACE_PREVIEW] ========== START ==========")
-        logger.info(f"[FACE_PREVIEW] Request from user: {current_user.id}")
-        logger.info(f"[FACE_PREVIEW] selfie_id={request.selfie_document_id}, id_id={request.id_document_id}")
+        logger.info("[FACE_PREVIEW] Request received")
         
         # Get documents
         service = DocumentService(db)
         logger.info(f"[FACE_PREVIEW] Step 1: Fetching documents from database...")
-        selfie_doc = await service.get_document(request.selfie_document_id)
-        id_doc = await service.get_document(request.id_document_id)
+        selfie_doc = await service.get_document_for_user(
+            request.selfie_document_id,
+            current_user.id
+        )
+        id_doc = await service.get_document_for_user(
+            request.id_document_id,
+            current_user.id
+        )
         logger.info(f"[FACE_PREVIEW] Step 1: ✓ Documents fetched")
         
         if not selfie_doc or not id_doc:
             logger.warning(f"[FACE_PREVIEW] Document not found")
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Document not found"
+            )
+
+        if (
+            selfie_doc.document_type != "SELFIE"
+            or id_doc.document_type != "IDENTITY_DOCUMENT"
+        ):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Document not found"
@@ -577,8 +600,6 @@ async def get_face_preview(
         from app.services.aws_rekognition_service import get_face_preview as rekognition_preview
 
         logger.info(f"[FACE_PREVIEW] Step 2: Starting face detection via AWS Rekognition...")
-        logger.info(f"[FACE_PREVIEW]   - selfie_url: {selfie_doc.cloudinary_url[:50]}...")
-        logger.info(f"[FACE_PREVIEW]   - id_url: {id_doc.cloudinary_url[:50]}...")
 
         try:
             # Rekognition es síncrono vía HTTP — timeout conservador de 20s
@@ -598,11 +619,6 @@ async def get_face_preview(
             )
         
         logger.info(f"[FACE_PREVIEW] Step 3: Processing results...")
-        logger.info(f"[FACE_PREVIEW]   - selfie_detected: {preview.get('selfie_detected')}")
-        logger.info(f"[FACE_PREVIEW]   - id_detected: {preview.get('id_detected')}")
-        logger.info(f"[FACE_PREVIEW]   - selfie_preview_size: {len(preview.get('selfie') or '')} bytes")
-        logger.info(f"[FACE_PREVIEW]   - id_preview_size: {len(preview.get('id_document') or '')} bytes")
-        
         response = FacePreviewResponse(
             success=True,
             selfie_preview=preview.get("selfie"),
@@ -623,10 +639,10 @@ async def get_face_preview(
         raise
     except Exception as e:
         logger.error(f"[FACE_PREVIEW] ========== END (ERROR) ==========")
-        logger.error(f"[FACE_PREVIEW] Exception: {type(e).__name__}: {str(e)}", exc_info=True)
+        logger.error("[FACE_PREVIEW] Processing failed: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate face preview: {str(e)}"
+            detail="Failed to generate face preview"
         )
 
 
@@ -976,10 +992,12 @@ async def verify_provider_manual(
 @router.get(
     "/verification-status/{verification_id}",
     response_model=ProviderVerificationResponse,
+    response_model_exclude={"admin_notes"},
     summary="Get verification status by ID"
 )
 async def get_verification_status(
     verification_id: int,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_async)
 ):
     """
@@ -996,8 +1014,11 @@ async def get_verification_status(
     """
     try:
         result = await db.execute(
-            select(ProviderVerification).where(
-                ProviderVerification.id == verification_id
+            select(ProviderVerification)
+            .join(Provider, Provider.id == ProviderVerification.provider_id)
+            .where(
+                ProviderVerification.id == verification_id,
+                Provider.user_id == current_user.id
             )
         )
         verification = result.scalar_one_or_none()
