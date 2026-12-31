@@ -229,7 +229,8 @@ class DocumentService:
     ) -> ProviderVerification:
         """
         Initiate face matching verification between selfie and ID.
-        Creates verification record and enqueues async processing job.
+        Creates a pending verification record. Automatic processing remains
+        disabled until the KYC pipeline has a reviewed, safe implementation.
         
         ARCHITECTURAL DECISION:
         Allow reinitiation of verification with new documents. This supports:

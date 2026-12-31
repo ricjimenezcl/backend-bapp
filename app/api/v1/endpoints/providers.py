@@ -209,45 +209,6 @@ async def validate_identity(
         status_code=503,
         detail="Identity verification is temporarily unavailable"
     )
-    result = await db.execute(select(Provider).where(Provider.id == provider_id))
-    provider = result.scalar_one_or_none()
-    if not provider:
-        raise HTTPException(status_code=404, detail=PROVIDER_NOT_FOUND)
-
-    if provider.user_id != current_user.id:
-        raise HTTPException(status_code=403, detail="Not authorized to validate this provider")
-
-    doc_upload = cloudinary.uploader.upload(identity_document.file, folder="providers/docs", public_id=f"provider_{provider_id}_doc")
-    selfie_upload = cloudinary.uploader.upload(selfie.file, folder="providers/selfies", public_id=f"provider_{provider_id}_selfie")
-
-    provider.identity_document_url = doc_upload.get("secure_url")
-    provider.selfie_url = selfie_upload.get("secure_url")
-    provider.validation_status = "pending"
-    provider.validation_notes = None
-    await db.commit()
-    await db.refresh(provider)
-
-    user_result = await db.execute(select(User).where(User.id == provider.user_id))
-    user = user_result.scalar_one_or_none()
-    return ProviderResponse(
-        id=provider.id,
-        user_id=provider.user_id,
-        run=provider.run or NO_REGISTRADO,
-        full_name=provider.full_name,
-        phone=provider.phone or NO_REGISTRADO,
-        avatar=provider.avatar,
-        bio=provider.bio or "",
-        rating_avg=provider.rating_avg,
-        created_at=provider.created_at,
-        updated_at=provider.updated_at,
-        email=user.email if user else "",
-        status=user.status if user else "",
-        identity_document_url=provider.identity_document_url,
-        selfie_url=provider.selfie_url,
-        validation_status=provider.validation_status,
-        validation_notes=provider.validation_notes,
-        is_profile_complete=bool(provider.run and provider.phone)
-    )
 
 
 @router.get("/search", response_model=dict)
@@ -346,33 +307,9 @@ async def validate_identity_me(
     db: AsyncSession = Depends(get_db_async)
 ):
     """Validación de identidad del proveedor autenticado (sin requerir provider_id en form)."""
-    if current_user.role != "PROVIDER":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User is not a provider")
-    result = await db.execute(select(Provider).where(Provider.user_id == current_user.id))
-    provider = result.scalar_one_or_none()
-    if not provider:
-        raise HTTPException(status_code=404, detail=PROVIDER_NOT_FOUND)
-    doc_upload = cloudinary.uploader.upload(identity_document.file, folder="providers/docs", public_id=f"provider_{provider.id}_doc")
-    selfie_upload = cloudinary.uploader.upload(selfie.file, folder="providers/selfies", public_id=f"provider_{provider.id}_selfie")
-    provider.identity_document_url = doc_upload.get("secure_url")
-    provider.selfie_url = selfie_upload.get("secure_url")
-    provider.validation_status = "pending"
-    provider.validation_notes = None
-    await db.commit()
-    await db.refresh(provider)
-    user_result = await db.execute(select(User).where(User.id == provider.user_id))
-    user = user_result.scalar_one_or_none()
-    return ProviderResponse(
-        id=provider.id, user_id=provider.user_id,
-        run=provider.run or NO_REGISTRADO, full_name=provider.full_name,
-        phone=provider.phone or NO_REGISTRADO, avatar=provider.avatar,
-        bio=provider.bio or "", rating_avg=provider.rating_avg,
-        created_at=provider.created_at, updated_at=provider.updated_at,
-        email=user.email if user else "", status=user.status if user else "",
-        identity_document_url=provider.identity_document_url,
-        selfie_url=provider.selfie_url,
-        validation_status=provider.validation_status,
-        validation_notes=provider.validation_notes
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Identity verification is temporarily unavailable"
     )
 
 

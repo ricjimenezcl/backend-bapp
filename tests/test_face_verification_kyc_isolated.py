@@ -333,11 +333,23 @@ class IsolatedKycPause(unittest.TestCase):
 
     def test_legacy_identity_endpoint_rejects_before_accessing_storage(self):
         tree = ast.parse((ROOT / "app/api/v1/endpoints/providers.py").read_text())
-        node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "validate_identity")
-        first = node.body[1] if ast.get_docstring(node) else node.body[0]
-        self.assertIsInstance(first, ast.Raise)
-        self.assertEqual(first.exc.func.id, "HTTPException")
-        self.assertEqual(next(k.value.value for k in first.exc.keywords if k.arg == "status_code"), 503)
+        endpoints = {
+            node.name: node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name in {"validate_identity", "validate_identity_me"}
+        }
+        self.assertEqual(set(endpoints), {"validate_identity", "validate_identity_me"})
+
+        for endpoint_name, node in endpoints.items():
+            first = node.body[1] if ast.get_docstring(node) else node.body[0]
+            with self.subTest(endpoint=endpoint_name):
+                self.assertIsInstance(first, ast.Raise)
+                self.assertEqual(first.exc.func.id, "HTTPException")
+                status_code = next(k.value for k in first.exc.keywords if k.arg == "status_code")
+                if isinstance(status_code, ast.Constant):
+                    self.assertEqual(status_code.value, 503)
+                else:
+                    self.assertEqual(status_code.attr, "HTTP_503_SERVICE_UNAVAILABLE")
 
 
 if __name__ == "__main__":

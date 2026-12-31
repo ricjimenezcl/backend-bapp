@@ -94,7 +94,9 @@ async def lifespan(app: FastAPI):
 
     _startup_logger.info("Starting up Service Finder API...")
     _startup_logger.info(f"Environment: {os.getenv('ENVIRONMENT', 'development')}")
-    _startup_logger.info(f"Database URL: {settings.DATABASE_URL[:50]}...")
+    _startup_logger.info(
+        "Database URL scheme: %s", settings.DATABASE_URL.split(":", 1)[0]
+    )
 
     try:
         async with engine_async.begin() as conn:
